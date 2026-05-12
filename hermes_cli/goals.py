@@ -657,11 +657,13 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit] + "… [truncated]"
 
 
-_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
-
-
 def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
-    """Best-effort extraction of a single JSON object from a possibly-prosey reply."""
+    """Best-effort extraction of a single JSON object from a possibly-prosey reply.
+
+    Uses ``json.JSONDecoder.raw_decode`` to find the first valid JSON object
+    starting from the first ``{``.  Correctly handles braces inside strings,
+    nested objects, and inputs containing multiple JSON values.
+    """
     if not raw:
         return None
     text = raw.strip()
@@ -673,12 +675,15 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(text)
     except Exception:
-        match = _JSON_OBJECT_RE.search(text)
-        if not match:
+        # Use raw_decode to find the first valid JSON value starting
+        # from the first '{'.  Unlike brace-counting, this correctly
+        # handles braces inside strings, escaped characters, etc.
+        start = text.find("{")
+        if start == -1:
             return None
         try:
-            data = json.loads(match.group(0))
-        except Exception:
+            data, _ = json.JSONDecoder().raw_decode(text, start)
+        except (json.JSONDecodeError, ValueError):
             return None
     return data if isinstance(data, dict) else None
 
@@ -1408,11 +1413,14 @@ class GoalManager:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
+        _max = int(max_turns) if max_turns else self.default_max_turns
+        if _max < 1:
+            _max = DEFAULT_MAX_TURNS
         state = GoalState(
             goal=goal,
             status=GoalStatus.ACTIVE.value,
             turns_used=0,
-            max_turns=int(max_turns) if max_turns else self.default_max_turns,
+            max_turns=_max,
             created_at=time.time(),
             last_turn_at=0.0,
             checklist=[],
@@ -1679,7 +1687,7 @@ class GoalManager:
                 ),
             )
 
-        if state.turns_used >= state.max_turns:
+        if state.turns_used > state.max_turns:
             state.status = GoalStatus.PAUSED.value
             state.paused_reason = f"turn budget exhausted ({state.turns_used}/{state.max_turns})"
             save_goal(self.session_id, state)
@@ -1727,7 +1735,7 @@ class GoalManager:
         With an empty checklist (e.g. decompose failed twice): fall back to
         the legacy freeform judge so the goal still has a way to terminate.
         """
-        if not last_response.strip():
+        if not last_response or not last_response.strip():
             return "continue", "empty response (nothing to evaluate)", False
 
         if state.checklist:

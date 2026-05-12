@@ -550,7 +550,7 @@ def _extract_scrape_payload(scrape_result: Any) -> Dict[str, Any]:
     return result_plain
 
 
-DEFAULT_MIN_LENGTH_FOR_SUMMARIZATION = 5000
+DEFAULT_MIN_LENGTH_FOR_SUMMARIZATION = 100_000
 
 def _is_nous_auxiliary_client(client: Any) -> bool:
     """Return True when the resolved auxiliary backend is Nous Portal."""
@@ -599,13 +599,14 @@ async def process_content_with_llm(
     
     For very large content (>500k chars), uses chunked processing with synthesis.
     For extremely large content (>2M chars), refuses to process entirely.
+    On failure, falls back to returning the first 50K chars of raw content.
     
     Args:
         content (str): The raw content to process
         url (str): The source URL (for context, optional)
         title (str): The page title (for context, optional)
         model (str): The model to use for processing (default: google/gemini-3-flash-preview)
-        min_length (int): Minimum content length to trigger processing (default: 5000)
+        min_length (int): Minimum content length to trigger processing (default: 100000)
         
     Returns:
         Optional[str]: Processed markdown content, or None if content too short or processing fails
@@ -614,7 +615,7 @@ async def process_content_with_llm(
     MAX_CONTENT_SIZE = 2_000_000  # 2M chars - refuse entirely above this
     CHUNK_THRESHOLD = 500_000     # 500k chars - use chunked processing above this
     CHUNK_SIZE = 100_000          # 100k chars per chunk
-    MAX_OUTPUT_SIZE = 5000        # Hard cap on final output size
+    MAX_OUTPUT_SIZE = 50_000       # Hard cap on final output size
     
     try:
         content_len = len(content)
@@ -676,9 +677,9 @@ async def process_content_with_llm(
         if len(content) > MAX_OUTPUT_SIZE:
             truncated += (
                 f"\n\n[Content truncated — showing first {MAX_OUTPUT_SIZE:,} of "
-                f"{len(content):,} chars. LLM summarization timed out. "
+                f"{len(content):,} chars. LLM summarization failed. "
                 f"To fix: increase auxiliary.web_extract.timeout in config.yaml, "
-                f"or use a faster auxiliary model. Use browser_navigate for the full page.]"
+                f"or use a faster auxiliary model. Use read_file or browser_navigate for the full page.]"
             )
         return truncated
 
@@ -1311,7 +1312,7 @@ def web_search_tool(query: str, limit: int = 5) -> str:
 async def web_extract_tool(
     urls: List[str],
     format: str = None,
-    use_llm_processing: bool = True,
+    use_llm_processing: bool = False,
     model: Optional[str] = None,
     min_length: int = DEFAULT_MIN_LENGTH_FOR_SUMMARIZATION
 ) -> str:
@@ -1324,7 +1325,7 @@ async def web_extract_tool(
     Args:
         urls (List[str]): List of URLs to extract content from
         format (str): Desired output format ("markdown" or "html", optional)
-        use_llm_processing (bool): Whether to process content with LLM for summarization (default: True)
+        use_llm_processing (bool): Whether to process content with LLM for summarization (default: False)
         model (Optional[str]): The model to use for LLM processing (defaults to current auxiliary backend model)
         min_length (int): Minimum content length to trigger LLM processing (default: 5000)
 
@@ -1648,7 +1649,7 @@ async def web_crawl_tool(
     url: str, 
     instructions: str = None, 
     depth: str = "basic", 
-    use_llm_processing: bool = True,
+    use_llm_processing: bool = False,
     model: Optional[str] = None,
     min_length: int = DEFAULT_MIN_LENGTH_FOR_SUMMARIZATION
 ) -> str:
@@ -2184,7 +2185,7 @@ if __name__ == "__main__":
     
     if nous_available:
         print("\nLLM-enhanced usage:")
-        print("  # Content automatically processed for pages >5000 chars (default)")
+        print("  # Content automatically processed for pages >100k chars (default)")
         print("  content = await web_extract_tool(['https://python.org/about/'])")
         print("")
         print("  # Customize processing parameters")
@@ -2240,7 +2241,7 @@ WEB_SEARCH_SCHEMA = {
 
 WEB_EXTRACT_SCHEMA = {
     "name": "web_extract",
-    "description": "Extract content from web page URLs. Returns page content in markdown format. Also works with PDF URLs (arxiv papers, documents, etc.) — pass the PDF link directly and it converts to markdown text. Pages under 5000 chars return full markdown; larger pages are LLM-summarized and capped at ~5000 chars per page. Pages over 2M chars are refused. If a URL fails or times out, use the browser tool to access it instead.",
+    "description": "Extract content from web page URLs. Returns page content in markdown format. Also works with PDF URLs (arxiv papers, documents, etc.) — pass the PDF link directly and it converts to markdown text. Returns raw extracted markdown. Results over 250K chars are saved to disk and you receive a preview with a file path — use read_file to access the full content. Pages over 2M chars are refused. If a URL fails or times out, use the browser tool to access it instead.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -2263,7 +2264,7 @@ registry.register(
     check_fn=check_web_api_key,
     requires_env=_web_requires_env(),
     emoji="🔍",
-    max_result_size_chars=100_000,
+    max_result_size_chars=250_000,
 )
 registry.register(
     name="web_extract",

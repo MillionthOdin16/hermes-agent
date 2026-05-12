@@ -455,6 +455,7 @@ export default class Ink {
       return
     }
 
+    const widthChanged = cols !== this.terminalColumns
     this.terminalColumns = cols
     this.terminalRows = rows
     this.altScreenParkPatch = makeAltScreenParkPatch(this.terminalRows)
@@ -483,27 +484,35 @@ export default class Ink {
     // by handleResume (SIGCONT) and the sleep-wake detector; resize itself
     // doesn't exit alt-screen. Do NOT write ERASE_SCREEN: render() below
     // can take ~80ms; erasing first leaves the screen blank that whole time.
+    //
+    // Height-only changes (Android keyboard dismiss) do NOT need a frame
+    // reset — the diff path handles row growth incrementally. Resetting
+    // frames on height-only changes blanks prevFrame, which makes the diff
+    // loop see every cell as changed, which triggers a fullReset in
+    // log-update.ts — the "wall of text" flash.
     if (this.altScreenActive && !this.isPaused && this.options.stdout.isTTY) {
       if (this.altScreenMouseTracking) {
         this.options.stdout.write(ENABLE_MOUSE_TRACKING)
       }
 
-      this.resetFramesForAltScreen()
-      this.needsEraseBeforePaint = true
-
-      // One last repaint after the resize burst settles closes any host-side
-      // reflow drift the normal diff path can't see.
-      this.resizeSettleTimer = setTimeout(() => {
-        this.resizeSettleTimer = null
-
-        if (!this.canAltScreenRepaint()) {
-          return
-        }
-
+      if (widthChanged) {
         this.resetFramesForAltScreen()
         this.needsEraseBeforePaint = true
-        this.render(this.currentNode!)
-      }, 160)
+
+        // One last repaint after the resize burst settles closes any host-side
+        // reflow drift the normal diff path can't see.
+        this.resizeSettleTimer = setTimeout(() => {
+          this.resizeSettleTimer = null
+
+          if (!this.canAltScreenRepaint()) {
+            return
+          }
+
+          this.resetFramesForAltScreen()
+          this.needsEraseBeforePaint = true
+          this.render(this.currentNode!)
+        }, 160)
+      }
     }
 
     // Already queued: later events in this burst updated dims/alt-screen

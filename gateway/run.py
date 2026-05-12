@@ -6633,22 +6633,26 @@ class GatewayRunner:
                     _final_text = str(_agent_result.get("final_response") or "")
                 elif isinstance(_agent_result, str):
                     _final_text = _agent_result
-                # Skip for empty responses (interrupted / errored) — the
-                # judge would almost always say "continue" and we'd loop
-                # on error. Let the user drive the next turn.
-                if _final_text.strip():
-                    try:
-                        session_entry = self.session_store.get_or_create_session(source)
-                    except Exception:
-                        session_entry = None
-                    if session_entry is not None:
-                        await self._post_turn_goal_continuation(
-                            session_entry=session_entry,
-                            source=source,
-                            final_response=_final_text,
-                        )
+                # Empty / errored responses: the agent may have hit a
+                # transient failure (model error, timeout, stream drop).
+                # Killing the goal loop on empty output creates a silent
+                # dead-end.  Enqueue a minimal continuation so the loop
+                # retries on the next turn; the turn budget is the real
+                # backstop for persistent failures.
+                if not _final_text.strip():
+                    _final_text = "[empty response — agent hit a transient error, retrying]"
+                try:
+                    session_entry = self.session_store.get_or_create_session(source)
+                except Exception:
+                    session_entry = None
+                if session_entry is not None:
+                    await self._post_turn_goal_continuation(
+                        session_entry=session_entry,
+                        source=source,
+                        final_response=_final_text,
+                    )
             except Exception as _goal_exc:
-                logger.debug("goal continuation hook failed: %s", _goal_exc)
+                logger.warning("goal continuation hook failed: %s", _goal_exc)
             return _agent_result
         finally:
             # If _run_agent replaced the sentinel with a real agent and

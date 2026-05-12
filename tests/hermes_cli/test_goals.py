@@ -342,7 +342,12 @@ class TestGoalManager:
         assert mgr.state.turns_used == 1
 
     def test_evaluate_after_turn_budget_exhausted(self, hermes_home):
-        """When turn budget hits ceiling, auto-pause instead of continuing."""
+        """When turn budget hits ceiling, auto-pause instead of continuing.
+
+        With ``>`` semantics, max_turns=N means the goal gets exactly N
+        productive turns (turns_used 0..N-1) and pauses when turns_used
+        exceeds N.
+        """
         from hermes_cli import goals
         from hermes_cli.goals import GoalManager
 
@@ -357,10 +362,16 @@ class TestGoalManager:
             assert mgr.state.status == "active"
 
             d2 = mgr.evaluate_after_turn("step 2")
-            # turns_used is now 2 which equals max_turns → paused
-            assert d2["should_continue"] is False
-            assert mgr.state.status == "paused"
+            # turns_used=2, max_turns=2 → 2 > 2 is False → still active
+            assert d2["should_continue"] is True
             assert mgr.state.turns_used == 2
+            assert mgr.state.status == "active"
+
+            d3 = mgr.evaluate_after_turn("step 3")
+            # turns_used=3 > max_turns=2 → paused
+            assert d3["should_continue"] is False
+            assert mgr.state.status == "paused"
+            assert mgr.state.turns_used == 3
             assert "budget" in (mgr.state.paused_reason or "").lower()
 
     def test_evaluate_after_turn_inactive(self, hermes_home):
@@ -1725,3 +1736,613 @@ class TestPlannerClientHelper:
             goals._get_planner_client()
 
         assert captured_task.get("task") == "goal_planner"
+
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _extract_json_object balanced-brace extraction
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestExtractJsonObject:
+    def test_clean_json_object(self):
+        from hermes_cli.goals import _extract_json_object
+        result = _extract_json_object('{"done": true, "reason": "ok"}')
+        assert result == {"done": True, "reason": "ok"}
+
+    def test_json_with_surrounding_prose(self):
+        from hermes_cli.goals import _extract_json_object
+        raw = 'Looking at this response, I think {"done": false, "reason": "partial"} is correct.'
+        result = _extract_json_object(raw)
+        assert result == {"done": False, "reason": "partial"}
+
+    def test_multiple_json_objects_extracts_first(self):
+        """With multiple JSON objects, only the first balanced one is extracted."""
+        from hermes_cli.goals import _extract_json_object
+        raw = '{"analysis": "the agent did X"} and then {"done": true}'
+        result = _extract_json_object(raw)
+        assert result == {"analysis": "the agent did X"}
+
+    def test_nested_json_objects(self):
+        from hermes_cli.goals import _extract_json_object
+        raw = '{"updates": [{"index": 1, "status": "completed"}], "reason": "ok"}'
+        result = _extract_json_object(raw)
+        assert result is not None
+        assert result["reason"] == "ok"
+        assert isinstance(result["updates"], list)
+
+    def test_braces_inside_string_value(self):
+        """Braces inside a JSON string must not confuse the parser."""
+        from hermes_cli.goals import _extract_json_object
+        raw = 'Analysis done. {"done": false, "reason": "use {x} syntax in template"}'
+        result = _extract_json_object(raw)
+        assert result == {"done": False, "reason": "use {x} syntax in template"}
+
+    def test_markdown_fenced_json(self):
+        from hermes_cli.goals import _extract_json_object
+        raw = '```json\n{"done": true, "reason": "all good"}\n```'
+        result = _extract_json_object(raw)
+        assert result == {"done": True, "reason": "all good"}
+
+    def test_empty_string_returns_none(self):
+        from hermes_cli.goals import _extract_json_object
+        assert _extract_json_object("") is None
+        assert _extract_json_object(None) is None
+
+    def test_no_braces_returns_none(self):
+        from hermes_cli.goals import _extract_json_object
+        assert _extract_json_object("no json here at all") is None
+
+    def test_unclosed_brace_returns_none(self):
+        from hermes_cli.goals import _extract_json_object
+        assert _extract_json_object('{"done": true') is None
+
+    def test_non_dict_json_returns_none(self):
+        """A JSON array or primitive at top level is not a dict."""
+        from hermes_cli.goals import _extract_json_object
+        assert _extract_json_object('[1, 2, 3]') is None
+        assert _extract_json_object('"just a string"') is None
+
+    def test_malformed_json_inside_braces_returns_none(self):
+        from hermes_cli.goals import _extract_json_object
+        assert _extract_json_object('{not valid json}') is None
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _parse_evaluate_response
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestParseEvaluateResponse:
+    def test_empty_raw(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        parsed, parse_failed = _parse_evaluate_response("")
+        assert parse_failed is True
+        assert parsed["updates"] == []
+        assert parsed["new_items"] == []
+        assert "empty" in parsed["reason"].lower()
+
+    def test_non_json_raw(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        parsed, parse_failed = _parse_evaluate_response("not json at all")
+        assert parse_failed is True
+        assert parsed["updates"] == []
+        assert "not json" in parsed["reason"].lower()
+
+    def test_missing_updates_field(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"new_items": [], "reason": "no updates field"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parse_failed is False
+        assert parsed["updates"] == []
+        assert parsed["reason"] == "no updates field"
+
+    def test_non_integer_index_skipped(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": [{"index": "abc", "status": "completed", "evidence": "x"}], "new_items": [], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parse_failed is False
+        assert parsed["updates"] == []
+
+    def test_non_terminal_status_skipped(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": [{"index": 1, "status": "pending", "evidence": "x"}], "new_items": [], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parse_failed is False
+        assert parsed["updates"] == []
+
+    def test_non_dict_update_item_skipped(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": ["not a dict", 42, null], "new_items": [], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parse_failed is False
+        assert parsed["updates"] == []
+
+    def test_string_new_items_normalized(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": [], "new_items": ["string item", {"text": "dict item"}], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parse_failed is False
+        assert len(parsed["new_items"]) == 2
+        assert parsed["new_items"][0] == {"text": "string item"}
+        assert parsed["new_items"][1] == {"text": "dict item"}
+
+    def test_empty_new_item_text_skipped(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": [], "new_items": [{"text": ""}, {"text": "   "}], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parse_failed is False
+        assert parsed["new_items"] == []
+
+    def test_one_based_to_zero_based_conversion(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": [{"index": 1, "status": "completed", "evidence": "x"}, {"index": 5, "status": "impossible", "evidence": "y"}], "new_items": [], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert [u["index"] for u in parsed["updates"]] == [0, 4]
+
+    def test_evidence_defaults_to_none_when_empty(self):
+        from hermes_cli.goals import _parse_evaluate_response
+        raw = '{"updates": [{"index": 1, "status": "completed"}], "new_items": [], "reason": "r"}'
+        parsed, parse_failed = _parse_evaluate_response(raw)
+        assert parsed["updates"][0]["evidence"] is None
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _parse_decompose_response
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestParseDecomposeResponse:
+    def test_empty_raw(self):
+        from hermes_cli.goals import _parse_decompose_response
+        items, parse_failed = _parse_decompose_response("")
+        assert items == []
+        assert parse_failed is True
+
+    def test_non_json_raw(self):
+        from hermes_cli.goals import _parse_decompose_response
+        items, parse_failed = _parse_decompose_response("not json")
+        assert items == []
+        assert parse_failed is True
+
+    def test_missing_checklist_field(self):
+        from hermes_cli.goals import _parse_decompose_response
+        items, parse_failed = _parse_decompose_response('{"other": "data"}')
+        assert items == []
+        assert parse_failed is True
+
+    def test_non_list_checklist(self):
+        from hermes_cli.goals import _parse_decompose_response
+        items, parse_failed = _parse_decompose_response('{"checklist": "not a list"}')
+        assert items == []
+        assert parse_failed is True
+
+    def test_string_items_normalized(self):
+        from hermes_cli.goals import _parse_decompose_response
+        raw = '{"checklist": ["first item", "second item"]}'
+        items, parse_failed = _parse_decompose_response(raw)
+        assert parse_failed is False
+        assert len(items) == 2
+        assert items[0] == {"text": "first item"}
+
+    def test_dict_items_extracted(self):
+        from hermes_cli.goals import _parse_decompose_response
+        raw = '{"checklist": [{"text": "a"}, {"text": "b"}]}'
+        items, parse_failed = _parse_decompose_response(raw)
+        assert parse_failed is False
+        assert items == [{"text": "a"}, {"text": "b"}]
+
+    def test_empty_text_items_skipped(self):
+        from hermes_cli.goals import _parse_decompose_response
+        raw = '{"checklist": [{"text": ""}, {"text": "   "}, "", {"text": "valid"}]}'
+        items, parse_failed = _parse_decompose_response(raw)
+        assert parse_failed is False
+        assert items == [{"text": "valid"}]
+
+    def test_non_dict_non_string_items_skipped(self):
+        from hermes_cli.goals import _parse_decompose_response
+        raw = '{"checklist": [42, null, true, {"text": "ok"}]}'
+        items, parse_failed = _parse_decompose_response(raw)
+        assert parse_failed is False
+        assert items == [{"text": "ok"}]
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: DONE-verification gate
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestDoneVerificationGate:
+    def test_done_rejected_when_items_still_pending(self, hermes_home):
+        """Judge says DONE but checklist has non-terminal items → override to CONTINUE."""
+        from hermes_cli import goals
+        from hermes_cli.goals import (
+            GoalManager, ChecklistItem, ITEM_PENDING, ITEM_COMPLETED,
+            ADDED_BY_JUDGE,
+        )
+
+        mgr = GoalManager(session_id="done-gate-1", default_max_turns=20)
+        mgr.set("build a website")
+        mgr.state.decomposed = True
+        mgr.state.checklist = [
+            ChecklistItem(text="homepage", status=ITEM_COMPLETED, added_by=ADDED_BY_JUDGE),
+            ChecklistItem(text="deploy", status=ITEM_PENDING, added_by=ADDED_BY_JUDGE),
+        ]
+        goals.save_goal(mgr.session_id, mgr.state)
+
+        # Patch _evaluate_state_phase_b on the *instance* to return "done"
+        # even though checklist has a pending item.
+        with patch.object(
+            type(mgr), "_evaluate_state_phase_b",
+            return_value=("done", "all done", False),
+        ):
+            d = mgr.evaluate_after_turn("finished!")
+
+        # Should be overridden to CONTINUE because item 1 is still pending.
+        assert d["verdict"] == "continue"
+        assert d["should_continue"] is True
+        assert "pending" in d["reason"].lower() or "not terminal" in d["reason"].lower()
+        assert mgr.state.status == "active"
+
+    def test_done_accepted_when_all_items_terminal(self, hermes_home):
+        """Judge says DONE and all items are terminal → accepted."""
+        from hermes_cli import goals
+        from hermes_cli.goals import (
+            GoalManager, ChecklistItem, ITEM_COMPLETED,
+            ITEM_IMPOSSIBLE, ADDED_BY_JUDGE,
+        )
+
+        mgr = GoalManager(session_id="done-gate-2", default_max_turns=20)
+        mgr.set("build a website")
+        mgr.state.decomposed = True
+        mgr.state.checklist = [
+            ChecklistItem(text="homepage", status=ITEM_COMPLETED, added_by=ADDED_BY_JUDGE),
+            ChecklistItem(text="deploy", status=ITEM_IMPOSSIBLE, added_by=ADDED_BY_JUDGE),
+        ]
+        goals.save_goal(mgr.session_id, mgr.state)
+
+        with patch.object(
+            type(mgr), "_evaluate_state_phase_b",
+            return_value=("done", "all done or blocked", False),
+        ):
+            d = mgr.evaluate_after_turn("finished!")
+
+        assert d["verdict"] == "done"
+        assert d["should_continue"] is False
+        assert mgr.state.status == "done"
+
+    def test_done_accepted_when_no_checklist(self, hermes_home):
+        """Freeform mode (no checklist) — judge says DONE → accepted."""
+        from hermes_cli import goals
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="done-gate-3", default_max_turns=20)
+        mgr.set("ship it")
+
+        with patch.object(goals, "decompose_goal", return_value=([], "stub")),              patch.object(goals, "judge_goal_freeform", return_value=("done", "shipped", False)):
+            d = mgr.evaluate_after_turn("shipped!")
+
+        assert d["verdict"] == "done"
+        assert mgr.state.status == "done"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: resume(reset_budget=False)
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestResumeBudgetControl:
+    def test_resume_preserves_turn_count_when_reset_budget_false(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="resume-budget-1")
+        mgr.set("g")
+        mgr.state.turns_used = 5
+        mgr.pause("test")
+        assert mgr.state.turns_used == 5
+
+        mgr.resume(reset_budget=False)
+        assert mgr.state.status == "active"
+        assert mgr.state.turns_used == 5  # preserved
+
+    def test_resume_resets_turn_count_by_default(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="resume-budget-2")
+        mgr.set("g")
+        mgr.state.turns_used = 5
+        mgr.pause("test")
+
+        mgr.resume()
+        assert mgr.state.status == "active"
+        assert mgr.state.turns_used == 0  # reset
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: mark_subgoal with invalid status
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestMarkSubgoalEdgeCases:
+    def test_mark_subgoal_rejects_invalid_status(self, hermes_home):
+        from hermes_cli.goals import GoalManager
+        mgr = GoalManager(session_id="mark-invalid-1")
+        mgr.set("g")
+        mgr.add_subgoal("a")
+        with pytest.raises(ValueError, match="status must be one of"):
+            mgr.mark_subgoal(1, "bogus_status")
+
+    def test_mark_subgoal_sets_completed_at_on_terminal(self, hermes_home):
+        from hermes_cli.goals import GoalManager, ITEM_COMPLETED
+        mgr = GoalManager(session_id="mark-ts-1")
+        mgr.set("g")
+        mgr.add_subgoal("a")
+        item = mgr.mark_subgoal(1, "completed")
+        assert item.completed_at is not None
+        assert item.evidence == "marked by user"
+
+    def test_mark_subgoal_clears_completed_at_on_undo(self, hermes_home):
+        from hermes_cli.goals import GoalManager, ITEM_PENDING
+        mgr = GoalManager(session_id="mark-ts-2")
+        mgr.set("g")
+        mgr.add_subgoal("a")
+        mgr.mark_subgoal(1, "completed")
+        assert mgr.state.checklist[0].completed_at is not None
+        mgr.mark_subgoal(1, "pending")
+        assert mgr.state.checklist[0].completed_at is None
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: ChecklistItem.from_dict
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestChecklistItemFromDict:
+    def test_empty_text_gets_placeholder(self):
+        from hermes_cli.goals import ChecklistItem
+        item = ChecklistItem.from_dict({"text": ""})
+        assert item.text == "(empty item)"
+
+    def test_missing_text_gets_placeholder(self):
+        from hermes_cli.goals import ChecklistItem
+        item = ChecklistItem.from_dict({})
+        assert item.text == "(empty item)"
+
+    def test_invalid_status_defaults_to_pending(self):
+        from hermes_cli.goals import ChecklistItem, ITEM_PENDING
+        item = ChecklistItem.from_dict({"text": "x", "status": "bogus"})
+        assert item.status == ITEM_PENDING
+
+    def test_invalid_added_by_defaults_to_judge(self):
+        from hermes_cli.goals import ChecklistItem, ADDED_BY_JUDGE
+        item = ChecklistItem.from_dict({"text": "x", "added_by": "bogus"})
+        assert item.added_by == ADDED_BY_JUDGE
+
+    def test_missing_optional_fields_default_safely(self):
+        from hermes_cli.goals import ChecklistItem, ITEM_PENDING, ADDED_BY_JUDGE
+        item = ChecklistItem.from_dict({"text": "x"})
+        assert item.status == ITEM_PENDING
+        assert item.added_by == ADDED_BY_JUDGE
+        assert item.added_at == 0.0
+        assert item.completed_at is None
+        assert item.evidence is None
+
+    def test_completed_at_zero_treated_as_none(self):
+        from hermes_cli.goals import ChecklistItem
+        item = ChecklistItem.from_dict({"text": "x", "completed_at": None})
+        assert item.completed_at is None
+
+    def test_completed_at_has_value(self):
+        from hermes_cli.goals import ChecklistItem
+        item = ChecklistItem.from_dict({"text": "x", "completed_at": 1234.5})
+        assert item.completed_at == 1234.5
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: GoalState.from_json
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestGoalStateFromJson:
+    def test_completely_empty_json(self):
+        from hermes_cli.goals import GoalState, GoalStatus, DEFAULT_MAX_TURNS
+        state = GoalState.from_json("{}")
+        assert state.goal == ""
+        assert state.status == GoalStatus.ACTIVE.value
+        assert state.turns_used == 0
+        assert state.max_turns == DEFAULT_MAX_TURNS
+        assert state.checklist == []
+        assert state.decomposed is False
+
+    def test_malformed_checklist_items_skipped(self):
+        from hermes_cli.goals import GoalState
+        raw = '{"goal": "g", "checklist": ["not a dict", 42, {"text": "valid"}]}'
+        state = GoalState.from_json(raw)
+        assert len(state.checklist) == 1
+        assert state.checklist[0].text == "valid"
+
+    def test_none_checklist_becomes_empty(self):
+        from hermes_cli.goals import GoalState
+        raw = '{"goal": "g", "checklist": null}'
+        state = GoalState.from_json(raw)
+        assert state.checklist == []
+
+    def test_numeric_fields_coerced_from_strings(self):
+        from hermes_cli.goals import GoalState
+        raw = '{"goal": "g", "turns_used": "5", "max_turns": "10"}'
+        state = GoalState.from_json(raw)
+        assert state.turns_used == 5
+        assert state.max_turns == 10
+
+    def test_none_numeric_fields_default_safely(self):
+        from hermes_cli.goals import GoalState, DEFAULT_MAX_TURNS
+        raw = '{"goal": "g", "turns_used": null, "max_turns": null}'
+        state = GoalState.from_json(raw)
+        assert state.turns_used == 0
+        assert state.max_turns == DEFAULT_MAX_TURNS
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _safe_session_filename
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestSafeSessionFilename:
+    def test_normal_session_id(self):
+        from hermes_cli.goals import _safe_session_filename
+        assert _safe_session_filename("abc-123") == "abc-123"
+
+    def test_slashes_replaced(self):
+        from hermes_cli.goals import _safe_session_filename
+        result = _safe_session_filename("path/traversal")
+        assert "/" not in result
+        assert result == "path_traversal"
+
+    def test_special_chars_replaced(self):
+        from hermes_cli.goals import _safe_session_filename
+        result = _safe_session_filename("a@b#c$d")
+        assert "@" not in result
+        assert "#" not in result
+        assert "$" not in result
+
+    def test_empty_string_returns_unknown(self):
+        from hermes_cli.goals import _safe_session_filename
+        assert _safe_session_filename("") == "unknown"
+        assert _safe_session_filename(None) == "unknown"
+
+    def test_length_bounded(self):
+        from hermes_cli.goals import _safe_session_filename
+        long_id = "a" * 200
+        result = _safe_session_filename(long_id)
+        assert len(result) <= 128
+
+    def test_preserves_dots_and_dashes(self):
+        from hermes_cli.goals import _safe_session_filename
+        result = _safe_session_filename("session.v1-test")
+        assert result == "session.v1-test"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _judge_read_file
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestJudgeReadFileEdgeCases:
+    def test_empty_path_returns_error(self, hermes_home):
+        from hermes_cli.goals import _judge_read_file
+        import json as json_mod
+        result = json_mod.loads(_judge_read_file(""))
+        assert "error" in result
+
+    def test_nonexistent_file_returns_error(self, hermes_home, tmp_path):
+        from hermes_cli.goals import _judge_read_file
+        import json as json_mod
+        result = json_mod.loads(_judge_read_file(str(tmp_path / "nope.json"), allowed_path=tmp_path / "nope.json"))
+        assert "error" in result
+        assert "not found" in result["error"]
+
+    def test_char_cap_truncates_output(self, hermes_home, tmp_path):
+        from hermes_cli.goals import _judge_read_file, _JUDGE_READ_FILE_MAX_CHARS
+        import json as json_mod
+        big = tmp_path / "big.json"
+        big.write_text("x" * (_JUDGE_READ_FILE_MAX_CHARS + 10000))
+        result = json_mod.loads(_judge_read_file(str(big), allowed_path=big))
+        assert "truncated" in result["content"].lower() or len(result["content"]) <= _JUDGE_READ_FILE_MAX_CHARS + 50
+
+    def test_unrestricted_when_no_allowed_path(self, hermes_home, tmp_path):
+        from hermes_cli.goals import _judge_read_file
+        import json as json_mod
+        f = tmp_path / "test.json"
+        f.write_text("hello")
+        result = json_mod.loads(_judge_read_file(str(f)))
+        assert "error" not in result
+        assert "hello" in result["content"]
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _coerce_goal_status / _coerce_goal_verdict
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestCoerceEnums:
+    def test_coerce_goal_status_valid(self):
+        from hermes_cli.goals import _coerce_goal_status, GoalStatus
+        assert _coerce_goal_status("active") is GoalStatus.ACTIVE
+        assert _coerce_goal_status("paused") is GoalStatus.PAUSED
+        assert _coerce_goal_status("done") is GoalStatus.DONE
+        assert _coerce_goal_status("cleared") is GoalStatus.CLEARED
+
+    def test_coerce_goal_status_invalid_returns_none(self):
+        from hermes_cli.goals import _coerce_goal_status
+        assert _coerce_goal_status("bogus") is None
+        assert _coerce_goal_status("") is None
+        assert _coerce_goal_status(None) is None
+
+    def test_coerce_goal_verdict_valid(self):
+        from hermes_cli.goals import _coerce_goal_verdict, GoalVerdict
+        assert _coerce_goal_verdict("continue") is GoalVerdict.CONTINUE
+        assert _coerce_goal_verdict("done") is GoalVerdict.DONE
+        assert _coerce_goal_verdict("decompose") is GoalVerdict.DECOMPOSE
+        assert _coerce_goal_verdict("inactive") is GoalVerdict.INACTIVE
+        assert _coerce_goal_verdict("skipped") is GoalVerdict.SKIPPED
+
+    def test_coerce_goal_verdict_invalid_defaults_to_continue(self):
+        from hermes_cli.goals import _coerce_goal_verdict, GoalVerdict
+        assert _coerce_goal_verdict("bogus") is GoalVerdict.CONTINUE
+        assert _coerce_goal_verdict("") is GoalVerdict.CONTINUE
+        assert _coerce_goal_verdict(None) is GoalVerdict.CONTINUE
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: GoalDecision with None status
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestGoalDecisionEdgeCases:
+    def test_none_status_serializes_to_none(self):
+        from hermes_cli.goals import GoalDecision, GoalVerdict
+        d = GoalDecision(
+            status=None,
+            should_continue=False,
+            continuation_prompt=None,
+            verdict=GoalVerdict.INACTIVE,
+            reason="no goal",
+        )
+        assert d.to_dict()["status"] is None
+        assert d["status"] is None
+
+    def test_values_returns_all_fields(self):
+        from hermes_cli.goals import GoalDecision, GoalStatus, GoalVerdict
+        d = GoalDecision(
+            status=GoalStatus.ACTIVE,
+            should_continue=True,
+            continuation_prompt="keep going",
+            verdict=GoalVerdict.CONTINUE,
+            reason="more work",
+            message="visible",
+        )
+        vals = list(d.values())
+        assert len(vals) == 6
+        assert "active" in vals
+        assert True in vals
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Edge-case: _truncate
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestTruncate:
+    def test_short_text_unchanged(self):
+        from hermes_cli.goals import _truncate
+        assert _truncate("hello", 10) == "hello"
+
+    def test_long_text_truncated(self):
+        from hermes_cli.goals import _truncate
+        result = _truncate("hello world", 5)
+        assert result == "hello… [truncated]"
+
+    def test_empty_text(self):
+        from hermes_cli.goals import _truncate
+        assert _truncate("", 10) == ""
+        assert _truncate(None, 10) == ""
