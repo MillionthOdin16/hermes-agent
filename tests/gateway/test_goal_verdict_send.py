@@ -10,6 +10,7 @@ never saw verdicts. This test locks in the fix.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -102,25 +103,39 @@ async def test_goal_verdict_done_sent_via_adapter_send(hermes_home):
     the user through the adapter's ``send()`` method."""
     runner, adapter, session_entry, src = _make_runner_with_adapter()
 
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import GoalManager, GoalDecision, GoalStatus, GoalVerdict
 
+    # Set and persist a goal so _post_turn_goal_continuation's fresh
+    # GoalManager sees it as active. Then mock evaluate_after_turn to
+    # return DONE — the message is deferred via _defer_goal_status_notice.
     mgr = GoalManager(session_entry.session_id)
     mgr.set("ship the feature")
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("done", "the feature shipped", False)):
+    with (
+        patch.object(runner, "_defer_goal_status_notice_after_delivery") as defer_mock,
+        patch(
+            "hermes_cli.goals.GoalManager.evaluate_after_turn",
+            return_value=GoalDecision(
+                status=GoalStatus.DONE,
+                should_continue=False,
+                continuation_prompt=None,
+                verdict=GoalVerdict.DONE,
+                reason="the feature shipped",
+                message="✓ Goal achieved: the feature shipped",
+            ),
+        ),
+    ):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
             final_response="I shipped the feature.",
         )
-        # fire-and-forget create_task — give the loop a tick
-        await asyncio.sleep(0.05)
 
-    assert len(adapter.sends) == 1, f"expected 1 send, got {len(adapter.sends)}: {adapter.sends}"
-    msg = adapter.sends[0]
-    assert msg["chat_id"] == "c1"
-    assert "Goal achieved" in msg["content"]
-    assert "the feature shipped" in msg["content"]
+    defer_mock.assert_called_once()
+    call_args = defer_mock.call_args
+    assert "Goal achieved" in call_args[0][1]
+    assert "the feature shipped" in call_args[0][1]
+    assert "Platform.TELEGRAM" in str(call_args[0][0].platform)
 
 
 @pytest.mark.asyncio

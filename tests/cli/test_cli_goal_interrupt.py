@@ -15,7 +15,9 @@ import queue
 import sys
 import uuid
 from pathlib import Path
+import time
 from unittest.mock import MagicMock, patch
+from hermes_cli.goals import ChecklistItem
 
 import pytest
 
@@ -187,10 +189,19 @@ class TestHealthyTurnStillRuns:
         cli.conversation_history = [
             {"role": "assistant", "content": "all finished, here's the result"},
         ]
+        # Pre-populate a completed checklist so the DONE-verification gate
+        # accepts the verdict — the new code validates that all items are
+        # terminal before accepting DONE.
+        from hermes_cli.goals import ITEM_COMPLETED
+        mgr.state.decomposed = True
+        mgr.state.checklist = [
+            ChecklistItem(text="step 1", status=ITEM_COMPLETED, completed_at=time.time()),
+            ChecklistItem(text="step 2", status=ITEM_COMPLETED, completed_at=time.time()),
+        ]
 
         with patch(
-            "hermes_cli.goals.judge_goal",
-            return_value=("done", "goal satisfied", False),
+            "hermes_cli.goals.evaluate_checklist",
+            return_value=({"updates": [], "new_items": [], "reason": "goal satisfied"}, False),
         ):
             cli._maybe_continue_goal_after_turn()
 
