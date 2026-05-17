@@ -1723,7 +1723,7 @@ def _format_process_notification(evt: dict) -> "str | None":
         _out = evt.get("output", "")
         _sup = evt.get("suppressed", 0)
         text = (
-            f"[IMPORTANT: Background process {_sid} matched "
+            f"[system] [IMPORTANT: Background process {_sid} matched "
             f"watch pattern \"{_pat}\".\n"
             f"Command: {_cmd}\n"
             f"Matched output:\n{_out}"
@@ -1737,7 +1737,7 @@ def _format_process_notification(evt: dict) -> "str | None":
     _exit = evt.get("exit_code", "?")
     _out = evt.get("output", "")
     return (
-        f"[IMPORTANT: Background process {_sid} completed "
+        f"[system] [IMPORTANT: Background process {_sid} completed "
         f"(exit code {_exit}).\n"
         f"Command: {_cmd}\n"
         f"Output:\n{_out}]"
@@ -2703,10 +2703,28 @@ class HermesCLI:
             pass
 
     def _recover_after_resize(self, app, original_on_resize) -> None:
-        """Recover a resized classic CLI without desynchronizing cursor state."""
-        self._clear_prompt_toolkit_screen(app, rebuild_scrollback=True)
-        _replay_output_history()
-        original_on_resize()
+        """Recover classic CLI resize without replaying lossy output history.
+
+        The old recovery path cleared the physical screen + scrollback
+        (ESC[2J + ESC[3J), then called _replay_output_history(). That
+        reconstructed previous Rich/panel output from _OUTPUT_HISTORY,
+        but _record_output_history() strips ANSI before storage. Result:
+        resize visibly reprinted the conversation and lost colors / Rich
+        formatting. Preserve native terminal scrollback and only ask
+        prompt_toolkit to redraw after its own resize handling.
+        """
+        try:
+            original_on_resize()
+        finally:
+            # Do NOT call app.renderer.reset() here. In non-fullscreen
+            # prompt_toolkit mode the renderer tracks how many rows of prompt
+            # + bottom toolbar/status bar it owns. Resetting that state after
+            # resize makes subsequent status timer invalidations stamp a new
+            # toolbar into scrollback instead of replacing the old one.
+            try:
+                app.invalidate()
+            except Exception:
+                pass
 
     def _schedule_resize_recovery(self, app, original_on_resize, delay: float = 0.12) -> None:
         """Debounce resize redraws so footer chrome is not stamped into scrollback."""
@@ -8130,10 +8148,19 @@ class HermesCLI:
             _cprint(f"  {mgr.status_line()}")
             return
 
-        if lower == "pause":
-            state = mgr.pause(reason="user-paused")
+        if lower in {"trace json", "trace --json"}:
+            _cprint(mgr.render_trace_json())
+            return
+
+        if lower == "trace":
+            _cprint(mgr.render_trace())
+            return
+
+        if lower == "pause" or lower.startswith("pause "):
+            reason = arg[5:].strip() or "user-paused"
+            state = mgr.pause(reason=reason)
             if state is None:
-                _cprint(f"  {_DIM}No goal set.{_RST}")
+                _cprint(f"  {_DIM}No goal to pause.{_RST}")
             else:
                 _cprint(f"  ⏸ Goal paused: {state.goal}")
             return
@@ -8150,7 +8177,15 @@ class HermesCLI:
                 )
             return
 
-        if lower in {"clear", "stop", "done"}:
+        if lower == "done":
+            state = mgr.mark_done("marked done by user")
+            if state is None:
+                _cprint(f"  {_DIM}No active goal.{_RST}")
+            else:
+                _cprint(f"  ✓ Goal marked done: {state.goal}")
+            return
+
+        if lower in {"clear", "stop"}:
             had = mgr.has_goal()
             mgr.clear()
             if had:
@@ -8256,7 +8291,7 @@ class HermesCLI:
         if not last_response.strip():
             return
 
-        decision = mgr.evaluate_after_turn(last_response, user_initiated=True)
+        decision = mgr.evaluate_after_turn(last_response, user_initiated=True, messages=self.conversation_history)
         msg = decision.get("message") or ""
         if msg:
             _cprint(f"  {msg}")
@@ -8265,7 +8300,7 @@ class HermesCLI:
             prompt = decision.get("continuation_prompt")
             if prompt:
                 try:
-                    self._pending_input.put(prompt)
+                    self._pending_input.put(f"[system] {prompt}")
                 except Exception as exc:
                     logging.debug("goal continuation enqueue failed: %s", exc)
 

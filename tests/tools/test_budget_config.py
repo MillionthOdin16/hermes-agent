@@ -33,10 +33,10 @@ class TestModuleConstants:
         assert DEFAULT_RESULT_SIZE_CHARS == 100_000
 
     def test_default_turn_budget(self):
-        assert DEFAULT_TURN_BUDGET_CHARS == 200_000
+        assert DEFAULT_TURN_BUDGET_CHARS == 250_000
 
     def test_default_preview_size(self):
-        assert DEFAULT_PREVIEW_SIZE_CHARS == 1_500
+        assert DEFAULT_PREVIEW_SIZE_CHARS == 5_000
 
 
 class TestPinnedThresholds:

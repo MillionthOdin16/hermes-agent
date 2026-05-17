@@ -143,6 +143,10 @@ VALID_HOOKS: Set[str] = {
     "on_session_finalize",
     "on_session_reset",
     "subagent_stop",
+    # Goal evidence producer hook. Return a dict or list of dicts shaped for
+    # GoalManager.record_external_evidence(); the goal core records evidence
+    # only, and judge/user authority remains the only completion path.
+    "goal_external_evidence",
     # Gateway pre-dispatch hook. Fired once per incoming MessageEvent
     # after the internal-event guard but BEFORE auth/pairing and agent
     # dispatch. Plugins may return a dict to influence flow:

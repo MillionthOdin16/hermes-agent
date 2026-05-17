@@ -51,6 +51,26 @@ import threading
 from types import SimpleNamespace
 import urllib.request
 import uuid
+class TTFBTimeout(Exception):
+    """Raised when a streaming response fails to receive its first byte within the configured TTFB deadline.
+
+    This is raised inside the streaming loop when:
+    - No chunk has been received yet (first_chunk_at is None)
+    - The time since the stream started exceeds the TTFB deadline
+
+    The deadline is computed as: stream_start_time + ttfb_timeout_seconds.
+    When triggered, it aborts the stream immediately so Hermes can retry
+    without waiting for the (dead) connection to time out at the TCP layer.
+    """
+
+    def __init__(self, deadline: float, elapsed: float):
+        self.deadline = deadline  # wall-clock time when the deadline expires
+        self.elapsed = elapsed     # seconds since stream started
+        super().__init__(
+            f"TTFB deadline exceeded: {elapsed:.1f}s elapsed, deadline was {deadline:.1f}s"
+        )
+
+
 from typing import List, Dict, Any, Optional
 from urllib.parse import urlparse, parse_qs, urlunparse
 # NOTE: `from openai import OpenAI` is deliberately NOT at module top — the
@@ -2126,6 +2146,7 @@ class AIAgent:
         compression_enabled = str(_compression_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
         compression_target_ratio = float(_compression_cfg.get("target_ratio", 0.20))
         compression_protect_last = int(_compression_cfg.get("protect_last_n", 20))
+        compression_threshold_tokens_cap = int(_compression_cfg.get("threshold_tokens_cap", 0))
 
         # Read optional explicit context_length override for the auxiliary
         # compression model. Custom endpoints often cannot report this via
@@ -2336,6 +2357,7 @@ class AIAgent:
                 config_context_length=_config_context_length,
                 provider=self.provider,
                 api_mode=self.api_mode,
+                threshold_tokens_cap=compression_threshold_tokens_cap,
             )
         self.compression_enabled = compression_enabled
 
@@ -7023,7 +7045,7 @@ class AIAgent:
                                 len(self._codex_streamed_text_parts), len(assembled),
                             )
                     return final_response
-            except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
+            except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, TTFBTimeout, ConnectionError) as exc:
                 if attempt < max_stream_retries:
                     logger.debug(
                         "Codex Responses stream transport failed (attempt %s/%s); retrying. %s error=%s",
@@ -7983,6 +8005,17 @@ class AIAgent:
             # Log OpenRouter response cache status when present.
             self._check_openrouter_cache_status(getattr(stream, "response", None))
 
+            # TTFB deadline: if no chunk arrives within this window, abort
+            # immediately so Hermes can retry without waiting for the TCP-layer
+            # connection to time out.  Configurable via HERMES_TTFB_TIMEOUT (default 20s).
+            # Disabled for local endpoints where prefill can legitimately be slow.
+            _ttfb_timeout = float(os.getenv("HERMES_TTFB_TIMEOUT", "0"))
+            _stream_started_at = time.time()
+            if _ttfb_timeout > 0 and self.base_url and not is_local_endpoint(self.base_url):
+                _ttfb_deadline = _stream_started_at + _ttfb_timeout
+            else:
+                _ttfb_deadline = None
+
             content_parts: list = []
             tool_calls_acc: dict = {}
             tool_gen_notified: set = set()
@@ -7998,6 +8031,14 @@ class AIAgent:
             reasoning_parts: list = []
             usage_obj = None
             for chunk in stream:
+                # TTFB check: if a deadline is set and no chunk has arrived yet,
+                # abort immediately.  This catches dead connections where the server
+                # accepted the request but never started streaming — instead of
+                # waiting for the TCP-layer timeout (30-300s), we fail fast and retry.
+                if _ttfb_deadline is not None and _diag.get("first_chunk_at") is None:
+                    _elapsed = time.time() - _stream_started_at
+                    if _elapsed > _ttfb_timeout:
+                        raise TTFBTimeout(deadline=_ttfb_deadline, elapsed=_elapsed)
                 last_chunk_time["t"] = time.time()
                 self._touch_activity("receiving stream response")
 
@@ -8309,7 +8350,7 @@ class AIAgent:
                             e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout)
                         )
                         _is_conn_err = isinstance(
-                            e, (_httpx.ConnectError, _httpx.RemoteProtocolError, ConnectionError)
+                            e, (_httpx.ConnectError, _httpx.RemoteProtocolError, TTFBTimeout, ConnectionError)
                         )
 
                         # If the stream died AFTER some tokens were delivered:

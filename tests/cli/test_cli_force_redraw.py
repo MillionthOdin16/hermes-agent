@@ -71,7 +71,7 @@ class TestForceFullRedraw:
             "invalidate",
         ]
 
-    def test_resize_rebuilds_scrollback_before_prompt_toolkit_redraw(self, bare_cli, monkeypatch):
+    def test_resize_preserves_scrollback_and_does_not_replay_lossy_history(self, bare_cli, monkeypatch):
         app = MagicMock()
         out = app.renderer.output
         events = []
@@ -81,22 +81,19 @@ class TestForceFullRedraw:
         out.cursor_goto.side_effect = lambda *_: events.append("home")
         out.flush.side_effect = lambda: events.append("flush")
         app.renderer.reset.side_effect = lambda **_: events.append("renderer_reset")
+        app.invalidate.side_effect = lambda: events.append("invalidate")
         monkeypatch.setattr(cli_mod, "_replay_output_history", lambda: events.append("replay"))
         original_on_resize = lambda: events.append("original_resize")
 
         bare_cli._recover_after_resize(app, original_on_resize)
 
         assert events == [
-            "reset_attrs",
-            "erase",
-            ("raw", "\x1b[3J"),
-            "home",
-            "flush",
-            "renderer_reset",
-            "replay",
             "original_resize",
+            "invalidate",
         ]
-        app.invalidate.assert_not_called()
+        out.erase_screen.assert_not_called()
+        out.write_raw.assert_not_called()
+        app.renderer.reset.assert_not_called()
 
     def test_force_redraw_uses_full_screen_clear_without_scrollback_clear(self, bare_cli):
         app = MagicMock()
