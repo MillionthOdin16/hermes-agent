@@ -10,8 +10,9 @@ of the last turn on the next attempt.
 
 The gateway classifier must distinguish:
 
-* ``compression_exhausted=True`` OR context-keyword errors OR a generic
-  ``400`` on a long history  → context-overflow → skip transcript
+* ``context_recovery_blocked=True`` OR the legacy ``compression_exhausted=True``
+  OR context-keyword errors OR a generic ``400`` on a long history
+  → context-overflow → skip transcript
 * everything else that fails → transient → persist the user message
 """
 
@@ -26,7 +27,8 @@ def _classify(agent_result: dict, history_len: int) -> tuple[bool, bool]:
     agent_failed_early = bool(agent_result.get("failed"))
     err = str(agent_result.get("error", "")).lower()
     is_context_overflow_failure = agent_failed_early and (
-        bool(agent_result.get("compression_exhausted"))
+        bool(agent_result.get("context_recovery_blocked"))
+        or bool(agent_result.get("compression_exhausted"))
         or any(p in err for p in (
             "context length", "context size", "context window",
             "maximum context", "token limit", "too many tokens",
@@ -42,7 +44,18 @@ def _classify(agent_result: dict, history_len: int) -> tuple[bool, bool]:
 class TestContextOverflowStillSkipsTranscript:
     """#1630 behavior must be preserved for real context-overflow cases."""
 
-    def test_compression_exhausted_is_context_overflow(self):
+    def test_context_recovery_blocked_is_context_overflow(self):
+        agent_result = {
+            "failed": True,
+            "context_recovery_blocked": True,
+            "compression_exhausted": True,
+            "error": "Request payload too large: max compression attempts reached.",
+        }
+        failed, ctx_overflow = _classify(agent_result, history_len=100)
+        assert failed
+        assert ctx_overflow
+
+    def test_legacy_compression_exhausted_is_context_overflow(self):
         agent_result = {
             "failed": True,
             "compression_exhausted": True,

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import httpx
 from typing import Any, Dict, List
 
 from agent.web_search_provider import WebSearchProvider
@@ -48,8 +49,6 @@ def _tavily_request(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     when ``TAVILY_API_KEY`` is unset; the caller catches and surfaces as
     a typed error response.
     """
-    import httpx
-
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
         raise ValueError(

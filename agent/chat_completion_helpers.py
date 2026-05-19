@@ -64,6 +64,17 @@ from utils import base_url_host_matches, base_url_hostname
 logger = logging.getLogger(__name__)
 
 
+class TTFBTimeout(Exception):
+    """Raised when a streaming response misses its first-byte deadline."""
+
+    def __init__(self, deadline: float, elapsed: float):
+        self.deadline = deadline
+        self.elapsed = elapsed
+        super().__init__(
+            f"TTFB deadline exceeded: {elapsed:.1f}s elapsed, deadline was {deadline:.1f}s"
+        )
+
+
 def _ra():
     """Lazy ``run_agent`` reference.
 
@@ -1923,6 +1934,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             _stream_stale_timeout = max(_stream_stale_timeout_base, 240.0)
         else:
             _stream_stale_timeout = _stream_stale_timeout_base
+    _ttfb_timeout = float(os.getenv("HERMES_TTFB_TIMEOUT", "0") or "0")
+    if _ttfb_timeout > 0 and agent.base_url and is_local_endpoint(agent.base_url):
+        _ttfb_timeout = 0.0
 
     t = threading.Thread(target=_call, daemon=True)
     t.start()
@@ -1948,17 +1962,37 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             )
 
         # Detect stale streams: connections kept alive by SSE pings
-        # but delivering no real chunks.  Kill the client so the
-        # inner retry loop can start a fresh connection.
+        # but delivering no real chunks. HERMES_TTFB_TIMEOUT is a stricter
+        # first-byte-only deadline for remote endpoints; after the first
+        # chunk, the normal stream stale timeout applies. Kill the client so
+        # the inner retry loop can start a fresh connection.
+        _first_chunk_missing = True
+        try:
+            _diag = request_client_holder.get("diag") or {}
+            _first_chunk_missing = _diag.get("first_chunk_at") is None
+        except Exception:
+            pass
+        _active_stale_timeout = _stream_stale_timeout
+        _ttfb_active = _first_chunk_missing and _ttfb_timeout > 0
+        if _ttfb_active:
+            _active_stale_timeout = min(_active_stale_timeout, _ttfb_timeout)
         _stale_elapsed = time.time() - last_chunk_time["t"]
-        if _stale_elapsed > _stream_stale_timeout:
+        if _stale_elapsed > _active_stale_timeout:
             _est_ctx = sum(len(str(v)) for v in api_kwargs.get("messages", [])) // 4
-            logger.warning(
-                "Stream stale for %.0fs (threshold %.0fs) — no chunks received. "
-                "model=%s context=~%s tokens. Killing connection.",
-                _stale_elapsed, _stream_stale_timeout,
-                api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
-            )
+            if _ttfb_active:
+                logger.warning(
+                    "TTFBTimeout: no first stream chunk for %.0fs (threshold %.0fs). "
+                    "model=%s context=~%s tokens. Killing connection.",
+                    _stale_elapsed, _active_stale_timeout,
+                    api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+                )
+            else:
+                logger.warning(
+                    "Stream stale for %.0fs (threshold %.0fs) — no chunks received. "
+                    "model=%s context=~%s tokens. Killing connection.",
+                    _stale_elapsed, _active_stale_timeout,
+                    api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+                )
             agent._emit_status(
                 f"⚠️ No response from provider for {int(_stale_elapsed)}s "
                 f"(model: {api_kwargs.get('model', 'unknown')}, "

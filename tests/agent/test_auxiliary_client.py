@@ -2665,6 +2665,94 @@ class TestBuildCallKwargsToolDedup:
         assert "tools" not in kwargs
 
 
+class TestBuildCallKwargsToolChoice:
+    """_build_call_kwargs must pass tool_choice through to the API kwargs."""
+
+    def test_tool_choice_auto(self):
+        kwargs = _build_call_kwargs(
+            provider="openai", model="gpt-4o", messages=[],
+            tool_choice="auto",
+        )
+        assert kwargs["tool_choice"] == "auto"
+
+    def test_tool_choice_none_not_in_kwargs(self):
+        """When tool_choice is None, it should not appear in kwargs."""
+        kwargs = _build_call_kwargs(
+            provider="openai", model="gpt-4o", messages=[],
+            tool_choice=None,
+        )
+        assert "tool_choice" not in kwargs
+
+    def test_tool_choice_with_tools(self):
+        tools = [{"type": "function", "function": {"name": "test_fn", "description": "test", "parameters": {}}}]
+        kwargs = _build_call_kwargs(
+            provider="openai", model="gpt-4o", messages=[],
+            tools=tools, tool_choice="auto",
+        )
+        assert kwargs["tools"] == tools
+        assert kwargs["tool_choice"] == "auto"
+
+    def test_tool_choice_required(self):
+        kwargs = _build_call_kwargs(
+            provider="openai", model="gpt-4o", messages=[],
+            tool_choice="required",
+        )
+        assert kwargs["tool_choice"] == "required"
+
+    def test_tool_choice_specific_function(self):
+        kwargs = _build_call_kwargs(
+            provider="openai", model="gpt-4o", messages=[],
+            tool_choice={"type": "function", "function": {"name": "my_fn"}},
+        )
+        assert kwargs["tool_choice"] == {"type": "function", "function": {"name": "my_fn"}}
+
+
+class TestCallLlmToolChoice:
+    """call_llm() must pass tool_choice through to _build_call_kwargs."""
+
+    def test_tool_choice_passed_through(self, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock(message=MagicMock(content="ok", tool_calls=None))]
+        mock_client.chat.completions.create.return_value = mock_response
+
+        with patch("agent.auxiliary_client._get_cached_client",
+                    return_value=(mock_client, "gpt-4o")), \
+             patch("agent.auxiliary_client._resolve_task_provider_model",
+                    return_value=("auto", "gpt-4o", None, None, None)):
+            call_llm(
+                task="goal_judge",
+                messages=[{"role": "user", "content": "test"}],
+                tools=[{"type": "function", "function": {"name": "read_file", "description": "read", "parameters": {}}}],
+                tool_choice="auto",
+            )
+
+        call_kwargs = mock_client.chat.completions.create.call_args[1]
+        assert call_kwargs["tool_choice"] == "auto"
+        assert "tools" in call_kwargs
+
+    def test_tool_choice_none_not_passed(self, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock(message=MagicMock(content="ok", tool_calls=None))]
+        mock_client.chat.completions.create.return_value = mock_response
+
+        with patch("agent.auxiliary_client._get_cached_client",
+                    return_value=(mock_client, "gpt-4o")), \
+             patch("agent.auxiliary_client._resolve_task_provider_model",
+                    return_value=("auto", "gpt-4o", None, None, None)):
+            call_llm(
+                task="goal_judge",
+                messages=[{"role": "user", "content": "test"}],
+                tool_choice=None,
+            )
+
+        call_kwargs = mock_client.chat.completions.create.call_args[1]
+        assert "tool_choice" not in call_kwargs
+
+
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     """Strip provider env vars so each test starts clean."""

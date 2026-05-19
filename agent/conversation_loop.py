@@ -2461,6 +2461,7 @@ def run_conversation(
                             "error": f"Request payload too large: max compression attempts ({max_compression_attempts}) reached.",
                             "partial": True,
                             "failed": True,
+                            "context_recovery_blocked": True,
                             "compression_exhausted": True,
                         }
                     agent._emit_status(f"⚠️  Request payload too large (413) — compression attempt {compression_attempts}/{max_compression_attempts}...")
@@ -2492,6 +2493,7 @@ def run_conversation(
                             "error": "Request payload too large (413). Cannot compress further.",
                             "partial": True,
                             "failed": True,
+                            "context_recovery_blocked": True,
                             "compression_exhausted": True,
                         }
 
@@ -2545,6 +2547,7 @@ def run_conversation(
                                 "error": f"Context length exceeded: max compression attempts ({max_compression_attempts}) reached.",
                                 "partial": True,
                                 "failed": True,
+                                "context_recovery_blocked": True,
                                 "compression_exhausted": True,
                             }
                         restart_with_compressed_messages = True
@@ -2618,6 +2621,7 @@ def run_conversation(
                             "error": f"Context length exceeded: max compression attempts ({max_compression_attempts}) reached.",
                             "partial": True,
                             "failed": True,
+                            "context_recovery_blocked": True,
                             "compression_exhausted": True,
                         }
                     agent._emit_status(f"🗜️ Context too large (~{approx_tokens:,} tokens) — compressing ({compression_attempts}/{max_compression_attempts})...")
@@ -2651,6 +2655,7 @@ def run_conversation(
                             "error": f"Context length exceeded ({approx_tokens:,} tokens). Cannot compress further.",
                             "partial": True,
                             "failed": True,
+                            "context_recovery_blocked": True,
                             "compression_exhausted": True,
                         }
 

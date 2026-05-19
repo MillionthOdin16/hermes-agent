@@ -493,3 +493,99 @@ class TestBypassWithBotnameSuffix:
 
         assert sk not in adapter._pending_messages
         assert any("handled:new" in r for r in adapter.sent_responses)
+
+
+class TestBypassThreshold:
+    """Commands with long text should not bypass — they need batch assembly."""
+
+    @pytest.mark.asyncio
+    async def test_short_queue_bypasses(self):
+        """/queue with short text bypasses immediately."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+
+        await adapter.handle_message(_make_event("/queue fix the bug"))
+
+        assert sk not in adapter._pending_messages
+        assert any("handled:queue" in r for r in adapter.sent_responses)
+
+    @pytest.mark.asyncio
+    async def test_long_queue_does_not_bypass(self):
+        """/queue with >=3500 chars falls through to normal dispatch (batch)."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+        # Mock _start_session_processing to prevent background task spawn
+        adapter._start_session_processing = MagicMock()
+
+        long_text = "/queue " + "x" * 3500
+        await adapter.handle_message(_make_event(long_text))
+
+        # Should NOT have been dispatched via bypass (no sent_responses)
+        assert not any("handled:queue" in r for r in adapter.sent_responses), (
+            "Long /queue bypassed instead of falling through to batch queue"
+        )
+
+    @pytest.mark.asyncio
+    async def test_short_steer_bypasses(self):
+        """/steer with short text bypasses immediately."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+
+        await adapter.handle_message(_make_event("/steer do this instead"))
+
+        assert sk not in adapter._pending_messages
+        assert any("handled:steer" in r for r in adapter.sent_responses)
+
+    @pytest.mark.asyncio
+    async def test_long_steer_does_not_bypass(self):
+        """/steer with >=3500 chars falls through to normal dispatch."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+        adapter._start_session_processing = MagicMock()
+
+        long_text = "/steer " + "y" * 3500
+        await adapter.handle_message(_make_event(long_text))
+
+        assert not any("handled:steer" in r for r in adapter.sent_responses)
+
+    @pytest.mark.asyncio
+    async def test_stop_always_bypasses_regardless_of_length(self):
+        """/stop must bypass even with long trailing text."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+
+        long_text = "/stop " + "z" * 5000
+        await adapter.handle_message(_make_event(long_text))
+
+        assert sk not in adapter._pending_messages
+        assert any("handled:stop" in r for r in adapter.sent_responses)
+
+    @pytest.mark.asyncio
+    async def test_threshold_boundary_3499_bypasses(self):
+        """Text at 3499 chars (just under threshold) bypasses."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+
+        text = "/queue " + "a" * (3499 - 7)  # total = 3499
+        await adapter.handle_message(_make_event(text))
+
+        assert any("handled:queue" in r for r in adapter.sent_responses)
+
+    @pytest.mark.asyncio
+    async def test_threshold_boundary_3500_does_not_bypass(self):
+        """Text at 3500 chars (at threshold) does NOT bypass."""
+        adapter = _make_adapter()
+        sk = _session_key()
+        adapter._active_sessions[sk] = asyncio.Event()
+        adapter._start_session_processing = MagicMock()
+
+        text = "/queue " + "b" * (3500 - 7)  # total = 3500
+        await adapter.handle_message(_make_event(text))
+
+        assert not any("handled:queue" in r for r in adapter.sent_responses)

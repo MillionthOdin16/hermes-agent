@@ -4307,16 +4307,28 @@ def _default_spawn(
         # --skills is additive to the profile's default skill set.
         "--skills", "kanban-worker",
     ]
+    # Auto-load kanban-orchestrator for the orchestrator profile so it
+    # has the decomposition playbook (anti-temptation rules, routing
+    # logic, dependency-linking instructions) without requiring the
+    # task creator to manually attach --skill kanban-orchestrator.
+    try:
+        from hermes_cli.config import load_config as _load_cfg
+        _cfg = _load_cfg()
+        _orch = (_cfg.get("kanban", {}).get("orchestrator_profile") or "").strip()
+        if _orch and profile_arg == _orch:
+            cmd.extend(["--skills", "kanban-orchestrator"])
+    except Exception:
+        pass
     # Per-task force-loaded skills. Each name goes in its own
     # `--skills X` pair rather than a single comma-joined arg: the CLI
     # accepts both forms (action='append' + comma-split), but
     # per-name pairs are easier to read in `ps` output and avoid any
     # quoting ambiguity if a skill name ever contains unusual chars.
     # Dedupe against the built-in so we don't double-load kanban-worker
-    # if a task author asks for it explicitly.
+    # or kanban-orchestrator if a task author asks for them explicitly.
     if task.skills:
         for sk in task.skills:
-            if sk and sk != "kanban-worker":
+            if sk and sk not in ("kanban-worker", "kanban-orchestrator"):
                 cmd.extend(["--skills", sk])
     cmd.extend([
         "chat",

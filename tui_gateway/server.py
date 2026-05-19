@@ -4742,10 +4742,15 @@ def _(rid, params: dict) -> dict:
         lower = arg.strip().lower()
         if not arg.strip() or lower == "status":
             return _ok(rid, {"type": "exec", "output": mgr.status_line()})
-        if lower == "pause":
-            state = mgr.pause(reason="user-paused")
+        if lower == "pause" or lower.startswith("pause "):
+            pause_reason = arg.strip()[len("pause"):].strip() or "user-paused"
+            state = mgr.pause(reason=pause_reason)
             out = "No goal set." if state is None else f"⏸ Goal paused: {state.goal}"
             return _ok(rid, {"type": "exec", "output": out})
+        if lower == "trace" or lower == "trace json":
+            if lower == "trace json":
+                return _ok(rid, {"type": "exec", "output": mgr.render_trace_json()})
+            return _ok(rid, {"type": "exec", "output": mgr.render_trace()})
         if lower == "resume":
             state = mgr.resume()
             if state is None:

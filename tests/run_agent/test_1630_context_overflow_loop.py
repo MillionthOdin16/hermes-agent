@@ -171,13 +171,16 @@ class TestGatewaySkipsPersistenceOnFailure:
         assert not agent_failed_early
 
 
-class TestCompressionExhaustedFlag:
-    """When compression is exhausted, the agent should set both
-    failed=True and compression_exhausted=True so the gateway can
-    auto-reset the session.  (#9893)"""
+class TestContextRecoveryBlockedFlag:
+    """When context recovery is blocked, the agent should set both
+    failed=True and context_recovery_blocked=True so the gateway can avoid
+    appending more transcript rows to the oversized session. The legacy
+    compression_exhausted flag stays as a compatibility alias, but the
+    gateway must not silently auto-reset the session; reset remains an
+    explicit user action. (#9893)"""
 
-    def test_compression_exhausted_returns_carry_flag(self):
-        """Simulate the return dict from a compression-exhausted agent."""
+    def test_context_recovery_blocked_returns_compatibility_flag(self):
+        """Simulate the return dict from an unrecoverable context-overflow turn."""
         agent_result = {
             "messages": [],
             "completed": False,
@@ -185,13 +188,15 @@ class TestCompressionExhaustedFlag:
             "error": "Request payload too large: max compression attempts (3) reached.",
             "partial": True,
             "failed": True,
+            "context_recovery_blocked": True,
             "compression_exhausted": True,
         }
         assert agent_result.get("failed")
+        assert agent_result.get("context_recovery_blocked")
         assert agent_result.get("compression_exhausted")
 
-    def test_normal_failure_not_compression_exhausted(self):
-        """Non-compression failures should not have compression_exhausted."""
+    def test_normal_failure_not_context_recovery_blocked(self):
+        """Non-context failures should not have recovery-blocked flags."""
         agent_result = {
             "messages": [],
             "completed": False,
@@ -199,6 +204,7 @@ class TestCompressionExhaustedFlag:
             "error": "Invalid API response after 3 retries",
         }
         assert agent_result.get("failed")
+        assert not agent_result.get("context_recovery_blocked")
         assert not agent_result.get("compression_exhausted")
 
 

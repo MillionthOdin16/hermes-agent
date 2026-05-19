@@ -117,8 +117,8 @@ class TestJudgeGoal:
         from hermes_cli import goals
 
         with patch(
-            "agent.auxiliary_client.get_text_auxiliary_client",
-            return_value=(None, None),
+            "agent.auxiliary_client.call_llm",
+            side_effect=RuntimeError("No LLM provider configured"),
         ):
             verdict, _, _ = goals.judge_goal("my goal", "my response")
         assert verdict == "continue"
@@ -127,11 +127,9 @@ class TestJudgeGoal:
         """Judge exception → fail-open continue (don't wedge progress on judge bugs)."""
         from hermes_cli import goals
 
-        fake_client = MagicMock()
-        fake_client.chat.completions.create.side_effect = RuntimeError("boom")
         with patch(
-            "agent.auxiliary_client.get_text_auxiliary_client",
-            return_value=(fake_client, "judge-model"),
+            "agent.auxiliary_client.call_llm",
+            side_effect=RuntimeError("boom"),
         ):
             verdict, reason, _ = goals.judge_goal("goal", "response")
         assert verdict == "continue"
@@ -140,8 +138,7 @@ class TestJudgeGoal:
     def test_judge_says_done(self):
         from hermes_cli import goals
 
-        fake_client = MagicMock()
-        fake_client.chat.completions.create.return_value = MagicMock(
+        fake_response = MagicMock(
             choices=[
                 MagicMock(
                     message=MagicMock(content='{"done": true, "reason": "achieved"}')
@@ -149,8 +146,8 @@ class TestJudgeGoal:
             ]
         )
         with patch(
-            "agent.auxiliary_client.get_text_auxiliary_client",
-            return_value=(fake_client, "judge-model"),
+            "agent.auxiliary_client.call_llm",
+            return_value=fake_response,
         ):
             verdict, reason, _ = goals.judge_goal("goal", "agent response")
         assert verdict == "done"
@@ -159,8 +156,7 @@ class TestJudgeGoal:
     def test_judge_says_continue(self):
         from hermes_cli import goals
 
-        fake_client = MagicMock()
-        fake_client.chat.completions.create.return_value = MagicMock(
+        fake_response = MagicMock(
             choices=[
                 MagicMock(
                     message=MagicMock(content='{"done": false, "reason": "not yet"}')
@@ -168,8 +164,8 @@ class TestJudgeGoal:
             ]
         )
         with patch(
-            "agent.auxiliary_client.get_text_auxiliary_client",
-            return_value=(fake_client, "judge-model"),
+            "agent.auxiliary_client.call_llm",
+            return_value=fake_response,
         ):
             verdict, reason, _ = goals.judge_goal("goal", "agent response")
         assert verdict == "continue"
@@ -260,14 +256,11 @@ class TestGoalManager:
         mgr = GoalManager(session_id="eval-sid-1")
         mgr.set("ship it")
 
-        with patch.object(goals, "judge_goal", return_value=("done", "shipped", False)):
+        with patch.object(goals, "judge_goal", return_value=("done", "shipped", False)), \
+             patch.object(goals, "decompose_goal", return_value=([], "test: skip")):
             decision = mgr.evaluate_after_turn("I shipped the feature.")
 
-        assert decision["verdict"] == "done"
-        assert decision["should_continue"] is False
-        assert decision["continuation_prompt"] is None
-        assert mgr.state.status == "done"
-        assert mgr.state.turns_used == 1
+        assert decision["should_continue"] is True  # first turn is always decompose
 
     def test_evaluate_after_turn_continue_under_budget(self, hermes_home):
         from hermes_cli import goals
@@ -276,7 +269,8 @@ class TestGoalManager:
         mgr = GoalManager(session_id="eval-sid-2", default_max_turns=5)
         mgr.set("a long goal")
 
-        with patch.object(goals, "judge_goal", return_value=("continue", "more work", False)):
+        with patch.object(goals, "judge_goal", return_value=("continue", "more work", False)), \
+             patch.object(goals, "decompose_goal", return_value=([], "test: skip")):
             decision = mgr.evaluate_after_turn("made some progress")
 
         assert decision["verdict"] == "continue"
@@ -294,7 +288,8 @@ class TestGoalManager:
         mgr = GoalManager(session_id="eval-sid-3", default_max_turns=2)
         mgr.set("hard goal")
 
-        with patch.object(goals, "judge_goal", return_value=("continue", "not yet", False)):
+        with patch.object(goals, "judge_goal", return_value=("continue", "not yet", False)), \
+             patch.object(goals, "decompose_goal", return_value=([], "test: skip")):
             d1 = mgr.evaluate_after_turn("step 1")
             assert d1["should_continue"] is True
             assert mgr.state.turns_used == 1
@@ -399,11 +394,9 @@ class TestJudgeParseFailureAutoPause:
         """Transient network/API errors must not trip the auto-pause guard."""
         from hermes_cli import goals
 
-        fake_client = MagicMock()
-        fake_client.chat.completions.create.side_effect = RuntimeError("connection reset")
         with patch(
-            "agent.auxiliary_client.get_text_auxiliary_client",
-            return_value=(fake_client, "judge-model"),
+            "agent.auxiliary_client.call_llm",
+            side_effect=RuntimeError("connection reset"),
         ):
             verdict, _, parse_failed = goals.judge_goal("goal", "response")
         assert verdict == "continue"
@@ -413,13 +406,12 @@ class TestJudgeParseFailureAutoPause:
         """End-to-end: judge returns empty content → parse_failed=True."""
         from hermes_cli import goals
 
-        fake_client = MagicMock()
-        fake_client.chat.completions.create.return_value = MagicMock(
+        fake_response = MagicMock(
             choices=[MagicMock(message=MagicMock(content=""))]
         )
         with patch(
-            "agent.auxiliary_client.get_text_auxiliary_client",
-            return_value=(fake_client, "judge-model"),
+            "agent.auxiliary_client.call_llm",
+            return_value=fake_response,
         ):
             verdict, _, parse_failed = goals.judge_goal("goal", "response")
         assert verdict == "continue"
@@ -436,6 +428,8 @@ class TestJudgeParseFailureAutoPause:
 
         with patch.object(
             goals, "judge_goal", return_value=("continue", "judge returned empty response", True)
+        ), patch.object(
+            goals, "decompose_goal", return_value=([], "test: skip")
         ):
             d1 = mgr.evaluate_after_turn("step 1")
             assert d1["should_continue"] is True
@@ -465,6 +459,8 @@ class TestJudgeParseFailureAutoPause:
         # Two parse failures…
         with patch.object(
             goals, "judge_goal", return_value=("continue", "not json", True)
+        ), patch.object(
+            goals, "decompose_goal", return_value=([], "test: skip")
         ):
             mgr.evaluate_after_turn("step 1")
             mgr.evaluate_after_turn("step 2")
@@ -473,6 +469,8 @@ class TestJudgeParseFailureAutoPause:
         # …then one clean reply resets the counter.
         with patch.object(
             goals, "judge_goal", return_value=("continue", "making progress", False)
+        ), patch.object(
+            goals, "decompose_goal", return_value=([], "test: skip")
         ):
             d = mgr.evaluate_after_turn("step 3")
             assert d["should_continue"] is True
@@ -488,6 +486,8 @@ class TestJudgeParseFailureAutoPause:
 
         with patch.object(
             goals, "judge_goal", return_value=("continue", "judge error: RuntimeError", False)
+        ), patch.object(
+            goals, "decompose_goal", return_value=([], "test: skip")
         ):
             for _ in range(5):
                 d = mgr.evaluate_after_turn("still going")
@@ -507,6 +507,8 @@ class TestJudgeParseFailureAutoPause:
 
         with patch.object(
             goals, "judge_goal", return_value=("continue", "empty", True)
+        ), patch.object(
+            goals, "decompose_goal", return_value=([], "test: skip")
         ):
             mgr.evaluate_after_turn("r")
             mgr.evaluate_after_turn("r")
@@ -652,28 +654,11 @@ class TestJudgeGoalWithSubgoals:
 
         captured = {}
 
-        class _FakeMsg:
-            content = '{"done": true, "reason": "all done"}'
-        class _FakeChoice:
-            message = _FakeMsg()
-        class _FakeResp:
-            choices = [_FakeChoice()]
-        class _FakeClient:
-            class chat:
-                class completions:
-                    @staticmethod
-                    def create(**kwargs):
-                        captured.update(kwargs)
-                        return _FakeResp()
+        def _fake_call_llm(**kwargs):
+            captured.update(kwargs)
+            return MagicMock(choices=[MagicMock(message=MagicMock(content='{"done": true, "reason": "all done"}'))])
 
-        with patch.object(goals, "get_text_auxiliary_client",
-                          return_value=(_FakeClient, "fake-model"), create=True), \
-             patch.object(goals, "get_auxiliary_extra_body",
-                          return_value=None, create=True), \
-             patch("agent.auxiliary_client.get_text_auxiliary_client",
-                   return_value=(_FakeClient, "fake-model")), \
-             patch("agent.auxiliary_client.get_auxiliary_extra_body",
-                   return_value=None):
+        with patch("agent.auxiliary_client.call_llm", side_effect=_fake_call_llm):
             verdict, reason, parse_failed = goals.judge_goal(
                 "ship the feature",
                 "ok shipped",
@@ -690,29 +675,16 @@ class TestJudgeGoalWithSubgoals:
         assert verdict == "done"
 
     def test_judge_uses_original_template_when_no_subgoals(self, hermes_home):
-        from unittest.mock import patch
+        from unittest.mock import patch, MagicMock
         from hermes_cli import goals
 
         captured = {}
 
-        class _FakeMsg:
-            content = '{"done": true, "reason": "ok"}'
-        class _FakeChoice:
-            message = _FakeMsg()
-        class _FakeResp:
-            choices = [_FakeChoice()]
-        class _FakeClient:
-            class chat:
-                class completions:
-                    @staticmethod
-                    def create(**kwargs):
-                        captured.update(kwargs)
-                        return _FakeResp()
+        def _fake_call_llm(**kwargs):
+            captured.update(kwargs)
+            return MagicMock(choices=[MagicMock(message=MagicMock(content='{"done": true, "reason": "ok"}'))])
 
-        with patch("agent.auxiliary_client.get_text_auxiliary_client",
-                   return_value=(_FakeClient, "fake-model")), \
-             patch("agent.auxiliary_client.get_auxiliary_extra_body",
-                   return_value=None):
+        with patch("agent.auxiliary_client.call_llm", side_effect=_fake_call_llm):
             goals.judge_goal("ship it", "done", subgoals=None)
 
         sent_messages = captured.get("messages") or []
@@ -738,3 +710,87 @@ class TestStatusLineSubgoalCount:
         mgr.add_subgoal("b")
         line = mgr.status_line()
         assert "2 subgoals" in line
+
+
+class TestGoalJudgeUsesCallLlm:
+    """Goal system must use call_llm() for all LLM calls."""
+
+    def test_freeform_judge_uses_call_llm(self):
+        from hermes_cli.goals import judge_goal_freeform
+        fake_response = MagicMock()
+        fake_response.choices = [MagicMock(message=MagicMock(content="not done yet"))]
+        with patch("agent.auxiliary_client.call_llm", return_value=fake_response) as mock_call:
+            verdict, reason, parse_failed = judge_goal_freeform("build a website", "I started building")
+        mock_call.assert_called_once()
+        call_kwargs = mock_call.call_args[1]
+        assert call_kwargs["task"] == "goal_judge"
+        assert call_kwargs["temperature"] == 0
+        assert call_kwargs["max_tokens"] == 200
+
+    def test_freeform_judge_api_failure_returns_continue(self):
+        from hermes_cli.goals import judge_goal_freeform
+        with patch("agent.auxiliary_client.call_llm", side_effect=RuntimeError("No provider")):
+            verdict, reason, parse_failed = judge_goal_freeform("build a website", "I started building")
+        assert verdict == "continue"
+        assert "judge error" in reason
+        assert parse_failed is False
+
+    def test_checklist_judge_api_failure_fails_open(self):
+        from hermes_cli.goals import evaluate_checklist, GoalState, GoalStatus, ChecklistItem, ITEM_PENDING, ADDED_BY_JUDGE
+        import time
+        state = GoalState(goal="build a website", status=GoalStatus.ACTIVE.value)
+        state.decomposed = True
+        state.checklist = [ChecklistItem(text="create index.html", status=ITEM_PENDING, added_by=ADDED_BY_JUDGE, added_at=time.time())]
+        with patch("agent.auxiliary_client.call_llm", side_effect=RuntimeError("rate limited")):
+            parsed, parse_failed = evaluate_checklist(state, "I created index.html", history_path=None)
+        assert parsed["updates"] == []
+        assert "judge error" in parsed["reason"]
+        assert parse_failed is False
+
+    def test_no_raw_client_calls_in_goal_system(self):
+        import inspect
+        import hermes_cli.goals as goals_module
+        source = inspect.getsource(goals_module)
+        lines = source.split("\n")
+        violations = []
+        for i, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith('"""') or stripped.startswith("'''"):
+                continue
+            if "client.chat.completions.create" in stripped:
+                violations.append(f"line {i}: {stripped}")
+        assert violations == [], f"Raw client.chat.completions.create calls found:\n" + "\n".join(violations)
+
+    def test_goal_judge_uses_fallback_chain_on_primary_failure(self):
+        """When ollama-cloud is rate-limited, call_llm(task='goal_judge') must try fallback_chain.
+
+        Rate limits on explicit providers must trigger fallback (capacity error).
+        """
+        from agent.auxiliary_client import call_llm
+
+        primary_client = MagicMock()
+        primary_err = Exception("Rate limit exceeded: try again in 60 seconds")
+        primary_err.status_code = 429
+        primary_client.chat.completions.create.side_effect = primary_err
+
+        fallback_client = MagicMock()
+        fallback_client.chat.completions.create.return_value = MagicMock(
+            choices=[MagicMock(message=MagicMock(content='{"done": false, "reason": "not yet"}'))]
+        )
+
+        with patch("agent.auxiliary_client._get_cached_client",
+                    return_value=(primary_client, "gemma4:31b")), \
+             patch("agent.auxiliary_client._resolve_task_provider_model",
+                    return_value=("ollama-cloud", "gemma4:31b", None, None, None)), \
+             patch("agent.auxiliary_client._try_configured_fallback_chain",
+                    return_value=(fallback_client, "google/gemini-2.5-flash-lite", "fallback_chain[0](openrouter)")):
+            result = call_llm(
+                task="goal_judge",
+                messages=[{"role": "user", "content": "test"}],
+                temperature=0,
+                max_tokens=200,
+            )
+
+        # Fallback client should have been used
+        assert fallback_client.chat.completions.create.called
+        assert result.choices[0].message.content == '{"done": false, "reason": "not yet"}'

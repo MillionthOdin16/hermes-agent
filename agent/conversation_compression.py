@@ -410,6 +410,13 @@ def compress_context(
                 agent.session_id or "",
                 boundary_reason="compression",
                 old_session_id=_old_sid,
+                platform=agent.platform or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+                model=getattr(agent, "model", ""),
+                base_url=getattr(agent, "base_url", ""),
+                api_key=getattr(agent, "api_key", ""),
+                provider=getattr(agent, "provider", ""),
+                api_mode=getattr(agent, "api_mode", ""),
+                context_length=getattr(agent.context_compressor, "context_length", 0),
             )
     except Exception as _ce_err:
         logger.debug("context engine on_session_start (compression): %s", _ce_err)

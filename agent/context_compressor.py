@@ -497,10 +497,10 @@ class ContextCompressor(ContextEngine):
         self.provider = provider
         self.api_mode = api_mode
         self.context_length = context_length
-        self.threshold_tokens = max(
-            int(context_length * self.threshold_percent),
-            MINIMUM_CONTEXT_LENGTH,
-        )
+        threshold = int(context_length * self.threshold_percent)
+        if self.threshold_tokens_cap > 0:
+            threshold = min(threshold, self.threshold_tokens_cap)
+        self.threshold_tokens = max(threshold, MINIMUM_CONTEXT_LENGTH)
         # Recalculate token budgets for the new context length so the
         # compressor stays calibrated after a model switch (e.g. 200K → 32K).
         target_tokens = int(self.threshold_tokens * self.summary_target_ratio)
@@ -524,6 +524,7 @@ class ContextCompressor(ContextEngine):
         provider: str = "",
         api_mode: str = "",
         abort_on_summary_failure: bool = False,
+        threshold_tokens_cap: int = 0,
     ):
         self.model = model
         self.base_url = base_url
@@ -531,6 +532,7 @@ class ContextCompressor(ContextEngine):
         self.provider = provider
         self.api_mode = api_mode
         self.threshold_percent = threshold_percent
+        self.threshold_tokens_cap = threshold_tokens_cap
         self.protect_first_n = protect_first_n
         self.protect_last_n = protect_last_n
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
@@ -882,6 +884,57 @@ class ContextCompressor(ContextEngine):
             parts.append(f"[{role.upper()}]: {content}")
 
         return "\n\n".join(parts)
+
+    def _build_continuity_anchor(self, tail_messages: List[Dict[str, Any]]) -> str:
+        """Build a deterministic current-task anchor from preserved tail turns.
+
+        The auxiliary summarizer can occasionally preserve a stale "Active
+        Task" during repeated compactions.  This anchor is generated locally
+        from the uncompressed tail so the latest user request and recent tool
+        evidence survive even when the summary prose is imperfect.
+        """
+        if not tail_messages:
+            return ""
+
+        latest_user = ""
+        recent_tool = ""
+        recent_assistant = ""
+        for msg in reversed(tail_messages):
+            role = msg.get("role")
+            text = redact_sensitive_text(_content_text_for_contains(msg.get("content") or "")).strip()
+            if not text:
+                continue
+            text = " ".join(text.split())
+            if len(text) > 700:
+                text = text[:697].rstrip() + "..."
+            if role == "user" and not latest_user:
+                latest_user = text
+            elif role == "tool" and not recent_tool:
+                recent_tool = text
+            elif role == "assistant" and not recent_assistant:
+                recent_assistant = text
+            if latest_user and recent_tool and recent_assistant:
+                break
+
+        if not latest_user and not recent_tool and not recent_assistant:
+            return ""
+
+        lines = [
+            "## Current Continuity Anchor",
+            "Generated deterministically from the uncompressed recent tail. "
+            "Use this to preserve the latest task after compaction.",
+        ]
+        if latest_user:
+            lines.append(f"- Latest user request: {latest_user}")
+        if recent_assistant:
+            lines.append(f"- Latest assistant state: {recent_assistant}")
+        if recent_tool:
+            lines.append(f"- Latest tool result: {recent_tool}")
+        lines.append(
+            "- Instruction: answer the newest user request in the live tail; "
+            "do not resume older summarized work unless the user asks."
+        )
+        return "\n".join(lines)
 
     def _fallback_to_main_for_compression(self, e: Exception, reason: str) -> None:
         """Switch from a separate ``summary_model`` back to the main model.
@@ -1658,6 +1711,10 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                 f"messages contained earlier work in this session. Continue based on the "
                 f"recent messages below and the current state of any files or resources."
             )
+
+        continuity_anchor = self._build_continuity_anchor(messages[compress_end:])
+        if continuity_anchor and "## Current Continuity Anchor" not in summary:
+            summary = summary.rstrip() + "\n\n" + continuity_anchor
 
         _merge_summary_into_tail = False
         last_head_role = messages[compress_start - 1].get("role", "user") if compress_start > 0 else "user"
