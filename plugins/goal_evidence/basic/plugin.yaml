@@ -1,0 +1,7 @@
+name: goal-evidence-basic
+kind: backend
+version: 0.1.0
+description: "Built-in goal evidence producer for bounded test-result and artifact-reference summaries."
+author: NousResearch
+hooks:
+  - goal_external_evidence
