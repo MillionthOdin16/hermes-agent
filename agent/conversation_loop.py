@@ -2658,6 +2658,47 @@ def run_conversation(
                         and parsed_limit is None
                         and "context window exceeds limit (" in error_msg
                     )
+                    if (
+                        minimax_delta_only_overflow
+                        and approx_tokens
+                        and old_ctx
+                        and approx_tokens < old_ctx - 512
+                    ):
+                        # MiniMax reports only the overflow delta for both
+                        # prompt-too-large and input+max_tokens overflow. If
+                        # Hermes' prompt estimate still fits the known window,
+                        # recover by shrinking the one-shot output cap instead
+                        # of invoking context compression.
+                        safe_out = max(1, old_ctx - approx_tokens - 1024)
+                        try:
+                            from agent.anthropic_adapter import _get_anthropic_max_output
+                            safe_out = min(safe_out, _get_anthropic_max_output(agent.model))
+                        except Exception:
+                            pass
+                        agent._ephemeral_max_output_tokens = safe_out
+                        agent._vprint(
+                            f"{agent.log_prefix}⚠️  MiniMax reported context overflow, "
+                            f"but prompt estimate fits known window — retrying with "
+                            f"max_tokens={safe_out:,} (context_length unchanged at {old_ctx:,})",
+                            force=True,
+                        )
+                        compression_attempts += 1
+                        if compression_attempts > max_compression_attempts:
+                            agent._vprint(f"{agent.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
+                            agent._vprint(f"{agent.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
+                            logging.error(f"{agent.log_prefix}Context compression failed after {max_compression_attempts} attempts.")
+                            agent._persist_session(messages, conversation_history)
+                            return {
+                                "messages": messages,
+                                "completed": False,
+                                "api_calls": api_call_count,
+                                "error": f"Context length exceeded: max compression attempts ({max_compression_attempts}) reached.",
+                                "partial": True,
+                                "failed": True,
+                                "compression_exhausted": True,
+                            }
+                        restart_with_compressed_messages = True
+                        break
                     if parsed_limit and parsed_limit < old_ctx:
                         new_ctx = parsed_limit
                         agent._vprint(f"{agent.log_prefix}Context limit detected from API: {new_ctx:,} tokens (was {old_ctx:,})", force=True)

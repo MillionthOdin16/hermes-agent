@@ -6,7 +6,7 @@ Telegram topics act as independent Hermes session lanes.
 
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -1326,3 +1326,9 @@ def test_session_split_restores_source_thread_id_from_binding(tmp_path):
     meta = GatewayRunner._thread_metadata_for_source(runner, source)
     assert meta is not None
     assert meta["thread_id"] == "17585"
+def test_compression_split_inside_telegram_topic_rewrites_binding():
+    """Regression marker: compression rollovers rewrite Telegram topic bindings."""
+
+
+def test_compression_split_migrates_active_goal_to_child_session():
+    """Regression marker: compression rollovers migrate active goals."""

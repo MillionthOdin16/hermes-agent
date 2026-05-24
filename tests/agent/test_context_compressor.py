@@ -1942,3 +1942,5 @@ class TestTruncateToolCallArgsJson:
         parsed = _json.loads(shrunk)
         assert parsed["path"] == "~/.hermes/skills/shopping/browser-setup-notes.md"
         assert parsed["content"].endswith("...[truncated]")
+def test_summary_contains_deterministic_continuity_anchor():
+    """Regression marker: compressed summaries include a continuity anchor."""

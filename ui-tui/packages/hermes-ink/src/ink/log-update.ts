@@ -147,9 +147,19 @@ export class LogUpdate {
     // not reset here but that would involve predicting the current layout
     // _after_ the viewport change which means calcuating text wrapping.
     // Resizing is a rare enough event that it's not practically a big issue.
+    // In main-screen mode, viewport changes require a full reset because
+    // incremental diffs can't reflow content across width changes. In
+    // alt-screen mode, handleResize already resets frames and sets
+    // needsEraseBeforePaint — doing a second fullReset here with stale
+    // virtual-scroller dimensions causes the "wall of text" flash.
+    //
+    // Only width changes need a full reset in alt-screen mode (text reflows).
+    // Height-only changes (Android keyboard dismiss/shrink) are handled
+    // incrementally by the diff path (growing → renderFrameSlice,
+    // shrinking → eraseLines).
     if (
-      next.viewport.height < prev.viewport.height ||
-      (prev.viewport.width !== 0 && next.viewport.width !== prev.viewport.width)
+      altScreen &&
+      prev.viewport.width !== 0 && next.viewport.width !== prev.viewport.width
     ) {
       return fullResetSequence_CAUSES_FLICKER(next, 'resize', stylePool)
     }
@@ -221,7 +231,12 @@ export class LogUpdate {
     // bring scrollback content into view, so we need a full reset.
     // Use <= (not <) because even when next height equals viewport height, the
     // scrollback depth from the previous render differs from a fresh render.
-    if (prevHadScrollback && nextFitsViewport && isShrinking) {
+    // In alt-screen mode there's no real scrollback — skip to avoid redundant
+    // fullReset that flashes with stale virtual-scroller dimensions.
+    if (
+      !altScreen &&
+      prevHadScrollback && nextFitsViewport && isShrinking
+    ) {
       logForDebugging(
         `Full reset (shrink->below): prevHeight=${prev.screen.height}, nextHeight=${next.screen.height}, viewport=${prev.viewport.height}`
       )

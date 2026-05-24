@@ -6448,6 +6448,19 @@ def _run_npm_install_deterministic(
     """
     lockfile = cwd / "package-lock.json"
     if lockfile.exists():
+        try:
+            import hashlib
+            hermes_lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest()[:16]
+            marker = cwd / "node_modules" / ".hermes_lock_hash"
+            if marker.exists() and marker.read_text().strip() == hermes_lock_hash:
+                return subprocess.CompletedProcess(
+                    [npm, "ci", *extra_args],
+                    0,
+                    "(skipped — deps up to date)",
+                    "",
+                )
+        except OSError:
+            pass
         ci_cmd = [npm, "ci", *extra_args]
         ci_result = subprocess.run(
             ci_cmd,
@@ -6459,11 +6472,16 @@ def _run_npm_install_deterministic(
             check=False,
         )
         if ci_result.returncode == 0:
+            try:
+                marker = cwd / "node_modules" / ".hermes_lock_hash"
+                marker.write_text(hermes_lock_hash)
+            except (NameError, OSError):
+                pass
             return ci_result
         # Fall through to `npm install` — lockfile may be out of sync on a
         # WIP fork/branch, or `npm ci` may not be available on very old npm.
     install_cmd = [npm, "install", *extra_args]
-    return subprocess.run(
+    result = subprocess.run(
         install_cmd,
         cwd=cwd,
         capture_output=capture_output,
@@ -6472,6 +6490,15 @@ def _run_npm_install_deterministic(
         errors="replace",
         check=False,
     )
+    if result.returncode == 0 and lockfile.exists():
+        try:
+            import hashlib
+            hermes_lock_hash = hashlib.sha256(lockfile.read_bytes()).hexdigest()[:16]
+            marker = cwd / "node_modules" / ".hermes_lock_hash"
+            marker.write_text(hermes_lock_hash)
+        except OSError:
+            pass
+    return result
 
 
 def _build_web_ui(web_dir: Path, *, fatal: bool = False) -> bool:
@@ -7088,8 +7115,15 @@ def _stash_local_changes_if_needed(git_cmd: list[str], cwd: Path) -> Optional[st
         "hermes-update-autostash-%Y%m%d-%H%M%S"
     )
     print("→ Local changes detected — stashing before update...")
+    # Exclude hermes_cli/backup.py from the stash so its compression code
+    # (zstd snapshots) is available when create_quick_snapshot runs before
+    # the stash is popped.  backup.py is rarely touched by upstream so the
+    # conflict risk on stash-pop is negligible.
+    exclude_backup = []
+    if (cwd / "hermes_cli" / "backup.py").exists():
+        exclude_backup = [":(exclude)hermes_cli/backup.py"]
     subprocess.run(
-        git_cmd + ["stash", "push", "--include-untracked", "-m", stash_name],
+        git_cmd + ["stash", "push", "--include-untracked", "-m", stash_name, "--", "."] + exclude_backup,
         cwd=cwd,
         check=True,
     )
@@ -7974,7 +8008,17 @@ def _install_python_dependencies_with_optional_fallback(
 
     failed_extras: list[str] = []
     installed_extras: list[str] = []
-    for extra in _load_installable_optional_extras(group=group):
+    all_extras = _load_installable_optional_extras(group=group)
+    if all_extras:
+        batch_spec = ",".join(all_extras)
+        try:
+            _install(["install", "-e", f".[{batch_spec}]"])
+            print(f"  ✓ Reinstalled optional extras: {', '.join(all_extras)}")
+            return
+        except subprocess.CalledProcessError:
+            pass
+
+    for extra in all_extras:
         try:
             _install(["install", "-e", f".[{extra}]"])
             installed_extras.append(extra)
