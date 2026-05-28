@@ -68,6 +68,7 @@ Usage:
 
 import json
 import logging
+import time
 
 from hermes_constants import get_hermes_home, display_hermes_home
 import os
@@ -76,10 +77,28 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, Tuple
 
+# Module-level caches for skill resolution.
+# _skills_list_cache: (timestamp, skills_list_result) — 5 minute TTL
+# _frontmatter_name_index: Dict[scan_dir, Dict[fm_name, (skill_dir, skill_md, fm_dict)]] — built once per scan_dir
+# _fm_index_built: Set[scan_dir] — which scan_dirs have had their index built
+_SKILLS_LIST_CACHE_TTL = 300  # 5 minutes
+_skills_list_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
+_frontmatter_name_index: Dict[Path, Dict[str, Tuple[Path, Path, Dict[str, Any]]]] = {}
+_fm_index_built: set = set()
+
 from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
 from utils import env_var_enabled
 from agent.skill_utils import EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS
+
+# Module-level caches for skill resolution.
+# _skills_list_cache: (timestamp, skills_list_result) — 5 minute TTL
+# _frontmatter_name_index: Dict[scan_dir, Dict[fm_name, (skill_dir, skill_md, fm_dict)]] — built once per scan_dir
+# _fm_index_built: Set[scan_dir] — which scan_dirs have had their index built
+_SKILLS_LIST_CACHE_TTL = 300  # 5 minutes
+_skills_list_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
+_frontmatter_name_index: Dict[Path, Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]]] = {}
+_fm_index_built: set = set()
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +112,53 @@ SKILLS_DIR = HERMES_HOME / "skills"
 # Anthropic-recommended limits for progressive disclosure efficiency
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
+MAX_SKILL_VIEW_CONTENT_CHARS = 32_000
+MAX_SKILL_VIEW_FILE_CHARS = 50_000
+
+
+def _truncate_head_tail(text: str, max_chars: int, *, label: str) -> str:
+    """Bound large skill payloads while preserving frontmatter and final notes."""
+    if len(text) <= max_chars:
+        return text
+    marker = (
+        f"\n\n[... middle of {label} truncated by skill_view; "
+        "request a specific linked file_path for more detail, or set "
+        "HERMES_SKILL_VIEW_FULL_CONTENT=1 to disable this cap ...]\n\n"
+    )
+    if max_chars <= len(marker) + 40:
+        return text[:max_chars]
+    remaining = max_chars - len(marker)
+    head_chars = remaining // 2
+    tail_chars = remaining - head_chars
+    return f"{text[:head_chars]}{marker}{text[-tail_chars:]}"
+
+
+def _maybe_bound_skill_view_content(
+    content: str,
+    *,
+    max_chars: int,
+    label: str,
+) -> tuple[str, Dict[str, Any]]:
+    """Return bounded content plus response metadata for skill_view callers."""
+    original_chars = len(content)
+    base_meta = {
+        "content_original_chars": original_chars,
+        "content_returned_chars": original_chars,
+    }
+    if env_var_enabled("HERMES_SKILL_VIEW_FULL_CONTENT") or original_chars <= max_chars:
+        return content, {"content_truncated": False, **base_meta}
+    bounded = _truncate_head_tail(content, max_chars, label=label)
+    return bounded, {
+        "content_truncated": True,
+        "content_original_chars": original_chars,
+        "content_returned_chars": len(bounded),
+        "truncation_hint": (
+            "skill_view returned a bounded head/tail excerpt to avoid inflating "
+            "future requests. Use skill_view(name, file_path=...) for linked "
+            "files or HERMES_SKILL_VIEW_FULL_CONTENT=1 when the full SKILL.md "
+            "must be loaded in one result."
+        ),
+    }
 
 # Platform identifiers for the 'platforms' frontmatter field.
 # Maps user-friendly names to sys.platform prefixes.
@@ -547,6 +613,76 @@ def _is_skill_disabled(name: str, platform: str = None) -> bool:
         return False
 
 
+def _get_cached_skills_list() -> Optional[List[Dict[str, Any]]]:
+    """Return cached skills list if fresh, else None. TTL: _SKILLS_LIST_CACHE_TTL seconds."""
+    global _skills_list_cache
+    if _skills_list_cache is None:
+        return None
+    timestamp, skills = _skills_list_cache
+    if time.monotonic() - timestamp < _SKILLS_LIST_CACHE_TTL:
+        return skills
+    return None
+
+
+def _set_cached_skills_list(skills: List[Dict[str, Any]]) -> None:
+    """Store skills list in cache with current timestamp."""
+    global _skills_list_cache
+    _skills_list_cache = (time.monotonic(), skills)
+
+
+def _invalidate_skills_list_cache() -> None:
+    """Clear the skills list cache. Call after patch application."""
+    global _skills_list_cache
+    _skills_list_cache = None
+
+
+def _build_frontmatter_index(scan_dirs: List[Path]) -> Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]]:
+    """
+    Build global frontmatter name index across all scan_dirs.
+
+    Returns Dict[fm_name, [(skill_dir, skill_md, fm_dict), ...]].
+    Each frontmatter name maps to ALL matching skills (collision preserved).
+    Local ~/.hermes/skills/ is indexed first; external dirs append for collisions.
+    """
+    from agent.skill_utils import iter_skill_index_files
+
+    full_index: Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]] = {}
+    for scan_dir in scan_dirs:
+        if scan_dir in _fm_index_built and scan_dir in _frontmatter_name_index:
+            for fm_name, entries in _frontmatter_name_index[scan_dir].items():
+                if fm_name not in full_index:
+                    full_index[fm_name] = list(entries)
+                else:
+                    full_index[fm_name].extend(list(entries))
+            continue
+
+        dir_index: Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]] = {}
+        for smd in iter_skill_index_files(scan_dir, "SKILL.md"):
+            try:
+                fm_content = smd.read_text(encoding="utf-8")[:512]
+                fm, _ = _parse_frontmatter(fm_content)
+                fm_name = fm.get("name", "")
+                if not fm_name:
+                    continue
+                entry = (smd.parent, smd, fm)
+                if fm_name not in dir_index:
+                    dir_index[fm_name] = []
+                dir_index[fm_name].append(entry)
+            except Exception:
+                continue
+
+        for fm_name, entries in dir_index.items():
+            if fm_name not in full_index:
+                full_index[fm_name] = list(entries)
+            else:
+                full_index[fm_name].extend(list(entries))
+
+        _frontmatter_name_index[scan_dir] = dir_index
+        _fm_index_built.add(scan_dir)
+
+    return full_index
+
+
 def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     """Recursively find all skills in ~/.hermes/skills/ and external dirs.
 
@@ -699,8 +835,17 @@ def skills_list(category: str = None, task_id: str = None) -> str:
                 ensure_ascii=False,
             )
 
-        # Find all skills
-        all_skills = _find_all_skills()
+        # Use cached result when possible (5-minute TTL, default skip_disabled=True path only)
+        if category is None:
+            cached = _get_cached_skills_list()
+            if cached is not None:
+                all_skills = cached
+            else:
+                all_skills = _find_all_skills()
+                _set_cached_skills_list(all_skills)
+        else:
+            # Category filter — always scan fresh (category changes cache key)
+            all_skills = _find_all_skills()
 
         if not all_skills:
             return json.dumps(
@@ -834,14 +979,21 @@ def _serve_plugin_skill(
                 "Could not preprocess plugin skill %s:%s", namespace, bare, exc_info=True
             )
 
+    rendered_content, content_meta = _maybe_bound_skill_view_content(
+        f"{banner}{rendered_content}" if banner else rendered_content,
+        max_chars=MAX_SKILL_VIEW_CONTENT_CHARS,
+        label=f"plugin skill {namespace}:{bare}",
+    )
+
     return json.dumps(
         {
             "success": True,
             "name": f"{namespace}:{bare}",
-            "content": f"{banner}{rendered_content}" if banner else rendered_content,
+            "content": rendered_content,
             "description": description,
             "linked_files": None,
             "readiness_status": SkillReadinessStatus.AVAILABLE.value,
+            **content_meta,
         },
         ensure_ascii=False,
     )
@@ -957,83 +1109,148 @@ def skill_view(
         skill_dir = None
         skill_md = None
 
-        # Collision detection: collect ALL candidates across every dir using
-        # every lookup strategy (direct path, recursive by parent dir name,
-        # legacy flat <name>.md). If more than one matches, refuse and tell
-        # the caller — silent shadowing of a local skill by a same-named
-        # external skill is a real bug class (`/skills` shows one, agent
-        # loaded the other) so we surface it loudly instead of guessing.
         from agent.skill_utils import iter_skill_index_files
 
-        candidates: List[Tuple[Optional[Path], Path]] = []  # (skill_dir, skill_md)
-        seen_md: set = set()
+        # Qualified path (contains "/"): use filesystem strategies directly.
+        # Bare name: skip filesystem scan, go straight to frontmatter index.
+        if "/" in name:
+            candidates: List[Tuple[Optional[Path], Path]] = []  # (skill_dir, skill_md)
+            seen_md: set = set()
 
-        def _record(sd: Optional[Path], smd: Path) -> None:
-            try:
-                key = smd.resolve()
-            except Exception:
-                key = smd
-            if key in seen_md:
-                return
-            seen_md.add(key)
-            candidates.append((sd, smd))
+            def _record(sd: Optional[Path], smd: Path) -> None:
+                try:
+                    key = smd.resolve()
+                except Exception:
+                    key = smd
+                if key in seen_md:
+                    return
+                seen_md.add(key)
+                candidates.append((sd, smd))
 
-        for search_dir in all_dirs:
-            # Strategy 1: direct path (e.g., "mlops/axolotl" or bare "axolotl"
-            # at the top of the dir).
-            direct_path = search_dir / name
-            if direct_path.is_dir() and (direct_path / "SKILL.md").exists():
-                _record(direct_path, direct_path / "SKILL.md")
-            elif direct_path.with_suffix(".md").exists():
-                _record(None, direct_path.with_suffix(".md"))
+            for search_dir in all_dirs:
+                # Strategy 1: direct path
+                direct_path = search_dir / name
+                if direct_path.is_dir() and (direct_path / "SKILL.md").exists():
+                    _record(direct_path, direct_path / "SKILL.md")
+                elif direct_path.with_suffix(".md").exists():
+                    _record(None, direct_path.with_suffix(".md"))
 
-            # Strategy 1b: categorized form for plugin namespace fall-through
-            # (e.g., a "myplugin:explore" name with no plugin registered also
-            # tries the on-disk path "myplugin/explore").
-            if local_category_name:
-                categorized_path = search_dir / local_category_name
-                if categorized_path.is_dir() and (categorized_path / "SKILL.md").exists():
-                    _record(categorized_path, categorized_path / "SKILL.md")
-                elif categorized_path.with_suffix(".md").exists():
-                    _record(None, categorized_path.with_suffix(".md"))
+                # Strategy 1b: categorized form for plugin namespace fall-through
+                if local_category_name:
+                    categorized_path = search_dir / local_category_name
+                    if categorized_path.is_dir() and (categorized_path / "SKILL.md").exists():
+                        _record(categorized_path, categorized_path / "SKILL.md")
+                    elif categorized_path.with_suffix(".md").exists():
+                        _record(None, categorized_path.with_suffix(".md"))
 
-            # Strategy 2: recursive by directory name (catches nested skills
-            # like "foundations/runtime/explore-codebase" called by bare name).
-            for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-                if found_skill_md.parent.name == name:
-                    _record(found_skill_md.parent, found_skill_md)
+                # Strategy 2: recursive by directory name
+                for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
+                    if found_skill_md.parent.name == name:
+                        _record(found_skill_md.parent, found_skill_md)
 
-            # Strategy 3: legacy flat <name>.md files anywhere under the dir.
-            for found_md in search_dir.rglob(f"{name}.md"):
-                if found_md.name != "SKILL.md":
-                    _record(None, found_md)
+                # Strategy 3: legacy flat <name>.md files
+                for found_md in search_dir.rglob(f"{name}.md"):
+                    if found_md.name != "SKILL.md":
+                        _record(None, found_md)
+        else:
+            candidates = []
 
-        if len(candidates) > 1:
-            paths = [str(smd) for _, smd in candidates]
-            logging.getLogger(__name__).warning(
-                "Skill name collision for '%s': %d candidates — %s",
-                name, len(candidates), "; ".join(paths),
+        # Bare-name resolution: use frontmatter index for collision detection and
+        # semantic lookup. Fall back to filesystem strategies when the fm index
+        # has no match — this preserves backward compat for ~113 skills with
+        # empty frontmatter names that relied on Strategy 2 directory matching.
+        fm_candidates: List[Tuple[Path, Path, Dict[str, Any]]] = []
+        if "/" not in name:
+            fm_index = _build_frontmatter_index(all_dirs)
+            fm_candidates = fm_index.get(name, [])
+
+        # Collision: multiple frontmatter matches for the same bare name
+        if len(fm_candidates) > 1:
+            logger.warning(
+                "Skill name '%s' has %d frontmatter matches — agent must disambiguate",
+                name, len(fm_candidates),
             )
+            candidate_summaries = []
+            for sd, smd, fm in fm_candidates:
+                try:
+                    rel_path = str(smd.relative_to(all_dirs[0])) if all_dirs else str(smd)
+                except ValueError:
+                    rel_path = str(smd)
+                candidate_summaries.append({
+                    "name": fm.get("name", name),
+                    "description": fm.get("description", ""),
+                    "path": rel_path,
+                    "skill_dir": str(sd),
+                })
             return json.dumps(
                 {
                     "success": False,
                     "error": (
-                        f"Ambiguous skill name '{name}': {len(candidates)} skills "
-                        "match across your local skills dir and external_dirs. "
-                        "Refusing to guess — load one explicitly by its categorized path."
+                        f"Ambiguous skill name '{name}' — {len(fm_candidates)} skills "
+                        "with that name exist. Use the full path to select one."
                     ),
-                    "matches": paths,
-                    "hint": (
-                        "Pass the full relative path instead of the bare name "
-                        "(e.g., 'category/skill-name'), or rename one of the "
-                        "colliding skills so each name is unique."
-                    ),
+                    "candidates": candidate_summaries,
+                    "hint": "Call skill_view with the full path to select: skill_view('category/skill')",
                 },
                 ensure_ascii=False,
             )
 
+        # Single frontmatter match: use it directly
+        if len(fm_candidates) == 1:
+            best_sd, best_smd, best_fm = fm_candidates[0]
+            candidates = [(best_sd, best_smd)]
+            logger.info("Skill '%s' resolved via frontmatter index: %s", name, best_smd)
+        elif not fm_candidates:
+            # No frontmatter match for bare name — run filesystem fallback.
+            # This handles skills with empty frontmatter names that rely on
+            # Strategy 2 directory-name matching (e.g., hermes-dashboard, cloudflare).
+            from agent.skill_utils import iter_skill_index_files
+
+            candidates: List[Tuple[Optional[Path], Path]] = []  # (skill_dir, skill_md)
+            seen_md: set = set()
+
+            def _record(sd: Optional[Path], smd: Path) -> None:
+                try:
+                    key = smd.resolve()
+                except Exception:
+                    key = smd
+                if key in seen_md:
+                    return
+                seen_md.add(key)
+                candidates.append((sd, smd))
+
+            for search_dir in all_dirs:
+                # Strategy 1: direct path
+                direct_path = search_dir / name
+                if direct_path.is_dir() and (direct_path / "SKILL.md").exists():
+                    _record(direct_path, direct_path / "SKILL.md")
+                elif direct_path.with_suffix(".md").exists():
+                    _record(None, direct_path.with_suffix(".md"))
+
+                # Strategy 1b: categorized form for plugin namespace fall-through
+                if local_category_name:
+                    categorized_path = search_dir / local_category_name
+                    if categorized_path.is_dir() and (categorized_path / "SKILL.md").exists():
+                        _record(categorized_path, categorized_path / "SKILL.md")
+                    elif categorized_path.with_suffix(".md").exists():
+                        _record(None, categorized_path.with_suffix(".md"))
+
+                # Strategy 2: recursive by directory name
+                for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
+                    if found_skill_md.parent.name == name:
+                        _record(found_skill_md.parent, found_skill_md)
+
+                # Strategy 3: legacy flat <name>.md files
+                for found_md in search_dir.rglob(f"{name}.md"):
+                    if found_md.name != "SKILL.md":
+                        _record(None, found_md)
+        else:
+            candidates = []
+
         if candidates:
             skill_dir, skill_md = candidates[0]
+        else:
+            skill_dir, skill_md = None, None
 
         if not skill_md or not skill_md.exists():
             available = [s["name"] for s in _sort_skills(_find_all_skills())[:20]]
@@ -1208,6 +1425,12 @@ def skill_view(
                     ensure_ascii=False,
                 )
 
+            content, content_meta = _maybe_bound_skill_view_content(
+                content,
+                max_chars=MAX_SKILL_VIEW_FILE_CHARS,
+                label=f"skill file {file_path}",
+            )
+
             return json.dumps(
                 {
                     "success": True,
@@ -1215,6 +1438,7 @@ def skill_view(
                     "file": file_path,
                     "content": content,
                     "file_type": target_file.suffix,
+                    **content_meta,
                 },
                 ensure_ascii=False,
             )
@@ -1379,6 +1603,12 @@ def skill_view(
                     "Could not preprocess skill content for %s", skill_name, exc_info=True
                 )
 
+        rendered_content, content_meta = _maybe_bound_skill_view_content(
+            rendered_content,
+            max_chars=MAX_SKILL_VIEW_CONTENT_CHARS,
+            label=f"skill {skill_name}",
+        )
+
         result = {
             "success": True,
             "name": skill_name,
@@ -1402,6 +1632,7 @@ def skill_view(
             "readiness_status": SkillReadinessStatus.SETUP_NEEDED.value
             if setup_needed
             else SkillReadinessStatus.AVAILABLE.value,
+            **content_meta,
         }
 
         setup_help = next((e["help"] for e in required_env_vars if e.get("help")), None)
@@ -1505,7 +1736,7 @@ SKILLS_LIST_SCHEMA = {
 
 SKILL_VIEW_SCHEMA = {
     "name": "skill_view",
-    "description": "Skills allow for loading information about specific tasks and workflows, as well as scripts and templates. Load a skill's full content or access its linked files (references, templates, scripts). First call returns SKILL.md content plus a 'linked_files' dict showing available references/templates/scripts. To access those, call again with file_path parameter.",
+    "description": "Skills allow for loading information about specific tasks and workflows, as well as scripts and templates. Load bounded SKILL.md content or access linked files (references, templates, scripts). Large content is returned as a head/tail excerpt with content_truncated metadata; call again with file_path for specific linked files.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -1564,4 +1795,5 @@ registry.register(
     handler=_skill_view_with_bump,
     check_fn=check_skills_requirements,
     emoji="📚",
+    max_result_size_chars=50_000,
 )

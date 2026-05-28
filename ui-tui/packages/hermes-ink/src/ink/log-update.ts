@@ -141,13 +141,17 @@ export class LogUpdate {
     const startTime = performance.now()
     const stylePool = this.options.stylePool
 
-    // Terminal hosts can reflow/preserve old cells on any resize, including
-    // height-only growth. A partial diff can then leave stale transcript rows
-    // or cut off bordered content even when our virtual scrollTop is correct.
-    // Resizing is rare enough that a full repaint is the safer tradeoff.
+    // Main-screen terminal hosts can reflow/preserve old cells on resize.
+    // In alt-screen mode, handleResize already resets frames; doing a second
+    // full reset for height-only changes causes the Android keyboard
+    // dismiss "wall of text" flash. Width changes still need a reset because
+    // text wrapping changes.
     if (
-      next.viewport.height !== prev.viewport.height ||
-      (prev.viewport.width !== 0 && next.viewport.width !== prev.viewport.width)
+      (!altScreen && (
+        next.viewport.height !== prev.viewport.height ||
+        (prev.viewport.width !== 0 && next.viewport.width !== prev.viewport.width)
+      )) ||
+      (altScreen && prev.viewport.width !== 0 && next.viewport.width !== prev.viewport.width)
     ) {
       return fullResetSequence_CAUSES_FLICKER(next, 'resize', stylePool)
     }
@@ -219,7 +223,12 @@ export class LogUpdate {
     // bring scrollback content into view, so we need a full reset.
     // Use <= (not <) because even when next height equals viewport height, the
     // scrollback depth from the previous render differs from a fresh render.
-    if (prevHadScrollback && nextFitsViewport && isShrinking) {
+    // In alt-screen mode there's no real scrollback — skip to avoid redundant
+    // fullReset that flashes with stale virtual-scroller dimensions.
+    if (
+      !altScreen &&
+      prevHadScrollback && nextFitsViewport && isShrinking
+    ) {
       logForDebugging(
         `Full reset (shrink->below): prevHeight=${prev.screen.height}, nextHeight=${next.screen.height}, viewport=${prev.viewport.height}`
       )
