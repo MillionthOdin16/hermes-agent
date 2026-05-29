@@ -65,6 +65,17 @@ from utils import base_url_host_matches, base_url_hostname
 logger = logging.getLogger(__name__)
 
 
+class TTFBTimeout(Exception):
+    """Raised when a streaming response misses its first-byte deadline."""
+
+    def __init__(self, deadline: float, elapsed: float):
+        self.deadline = deadline
+        self.elapsed = elapsed
+        super().__init__(
+            f"TTFB deadline exceeded: {elapsed:.1f}s elapsed, deadline was {deadline:.1f}s"
+        )
+
+
 def _ra():
     """Lazy ``run_agent`` reference.
 
@@ -1017,7 +1028,12 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
 
 
 
-def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool:
+def try_activate_fallback(
+    agent,
+    reason: "FailoverReason | None" = None,
+    *,
+    api_error: Exception | None = None,
+) -> bool:
     """Switch to the next fallback model/provider in the chain.
 
     Called when the current model is failing after retries.  Swaps the
@@ -1028,6 +1044,11 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
     Uses the centralized provider router (resolve_provider_client) for
     auth resolution and client construction — no duplicated provider→key
     mappings.
+
+    When ``api_error`` is a transport-level failure (no HTTP status code),
+    fallbacks sharing the same ``base_url`` as the current provider are
+    skipped. The endpoint itself is unreachable, so another model on the same
+    host is expected to fail identically.
     """
     if reason in {FailoverReason.rate_limit, FailoverReason.billing}:
         # Only start cooldown when leaving the primary provider.  If we're
@@ -1046,7 +1067,7 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
     fb_provider = (fb.get("provider") or "").strip().lower()
     fb_model = (fb.get("model") or "").strip()
     if not fb_provider or not fb_model:
-        return agent._try_activate_fallback()  # skip invalid, try next
+        return agent._try_activate_fallback(reason, api_error=api_error)  # skip invalid, try next
 
     # Skip entries that resolve to the current (provider, model) — falling
     # back to the same backend that just failed loops the failure. Compare
@@ -1061,7 +1082,7 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
             "Fallback skip: chain entry %s/%s matches current provider/model",
             fb_provider, fb_model,
         )
-        return agent._try_activate_fallback()
+        return agent._try_activate_fallback(reason, api_error=api_error)
     if (
         fb_base_url_for_dedup
         and current_base_url
@@ -1072,7 +1093,28 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
             "Fallback skip: chain entry base_url %s matches current backend",
             fb_base_url_for_dedup,
         )
-        return agent._try_activate_fallback()
+        return agent._try_activate_fallback(reason, api_error=api_error)
+
+    is_transport_error = api_error is not None and not getattr(api_error, "status_code", None)
+    if is_transport_error and current_base_url:
+        fb_effective_url = fb_base_url_for_dedup
+        if not fb_effective_url:
+            try:
+                from providers import get_provider_profile
+
+                fb_profile = get_provider_profile(fb_provider)
+                if fb_profile and fb_profile.base_url:
+                    fb_effective_url = fb_profile.base_url.rstrip("/").lower()
+            except Exception:
+                pass
+        if fb_effective_url and fb_effective_url == current_base_url:
+            logger.warning(
+                "Fallback skip: transport error on %s, skipping same-endpoint fallback %s/%s",
+                current_base_url,
+                fb_provider,
+                fb_model,
+            )
+            return agent._try_activate_fallback(reason, api_error=api_error)
 
     # Use centralized router for client construction.
     # raw_codex=True because the main agent needs direct responses.stream()
@@ -1103,7 +1145,7 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
             logger.warning(
                 "Fallback to %s failed: provider not configured",
                 fb_provider)
-            return agent._try_activate_fallback()  # try next in chain
+            return agent._try_activate_fallback(reason, api_error=api_error)  # try next in chain
         try:
             from hermes_cli.model_normalize import normalize_model_for_provider
 
@@ -1273,7 +1315,7 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
         return True
     except Exception as e:
         logger.error("Failed to activate fallback %s: %s", fb_model, e)
-        return agent._try_activate_fallback()  # try next in chain
+        return agent._try_activate_fallback(reason, api_error=api_error)  # try next in chain
 
 
 
@@ -2322,6 +2364,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             _stream_stale_timeout = max(_stream_stale_timeout_base, 240.0)
         else:
             _stream_stale_timeout = _stream_stale_timeout_base
+    _ttfb_timeout = float(os.getenv("HERMES_TTFB_TIMEOUT", "0") or "0")
+    if _ttfb_timeout > 0 and agent.base_url and is_local_endpoint(agent.base_url):
+        _ttfb_timeout = 0.0
 
     t = threading.Thread(target=_call, daemon=True)
     t.start()
@@ -2347,18 +2392,38 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             )
 
         # Detect stale streams: connections kept alive by SSE pings
-        # but delivering no real chunks.  Kill the client so the
-        # inner retry loop can start a fresh connection.
+        # but delivering no real chunks. HERMES_TTFB_TIMEOUT is a stricter
+        # first-byte-only deadline for remote endpoints; after the first
+        # chunk, the normal stream stale timeout applies. Kill the client so
+        # the inner retry loop can start a fresh connection.
+        _first_chunk_missing = True
+        try:
+            _diag = request_client_holder.get("diag") or {}
+            _first_chunk_missing = _diag.get("first_chunk_at") is None
+        except Exception:
+            pass
+        _active_stale_timeout = _stream_stale_timeout
+        _ttfb_active = _first_chunk_missing and _ttfb_timeout > 0
+        if _ttfb_active:
+            _active_stale_timeout = min(_active_stale_timeout, _ttfb_timeout)
         _stale_elapsed = time.time() - last_chunk_time["t"]
-        if _stale_elapsed > _stream_stale_timeout:
+        if _stale_elapsed > _active_stale_timeout:
             _est_ctx = estimate_request_context_tokens(api_kwargs)
-            logger.warning(
-                "Stream stale for %.0fs (threshold %.0fs) — no chunks received. "
-                "model=%s context=~%s tokens. Killing connection.",
-                _stale_elapsed, _stream_stale_timeout,
-                api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
-            )
-            agent._buffer_status(
+            if _ttfb_active:
+                logger.warning(
+                    "TTFBTimeout: no first stream chunk for %.0fs (threshold %.0fs). "
+                    "model=%s context=~%s tokens. Killing connection.",
+                    _stale_elapsed, _active_stale_timeout,
+                    api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+                )
+            else:
+                logger.warning(
+                    "Stream stale for %.0fs (threshold %.0fs) — no chunks received. "
+                    "model=%s context=~%s tokens. Killing connection.",
+                    _stale_elapsed, _active_stale_timeout,
+                    api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+                )
+            agent._emit_status(
                 f"⚠️ No response from provider for {int(_stale_elapsed)}s "
                 f"(model: {api_kwargs.get('model', 'unknown')}, "
                 f"context: ~{_est_ctx:,} tokens). "
