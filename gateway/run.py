@@ -8615,8 +8615,13 @@ class GatewayRunner:
                                     # and searchable via session_search.
                                     _hyg_new_sid = _hyg_agent.session_id
                                     if _hyg_new_sid != session_entry.session_id:
-                                        session_entry.session_id = _hyg_new_sid
-                                        self.session_store._save()
+                                        self._persist_gateway_session_rollover(
+                                            session_key=session_key,
+                                            source=source,
+                                            session_entry=session_entry,
+                                            new_session_id=_hyg_new_sid,
+                                            reason="session_hygiene",
+                                        )
 
                                     self.session_store.rewrite_transcript(
                                         session_entry.session_id, _compressed
@@ -9017,25 +9022,21 @@ class GatewayRunner:
                     session_entry.session_id,
                 )
 
-            # When compression is exhausted, the session is permanently too
-            # large to process.  Auto-reset it so the next message starts
-            # fresh instead of replaying the same oversized context in an
-            # infinite fail loop.  (#9893)
+            # When compression is exhausted, do not silently rotate the session.
+            # Skipping transcript persistence above prevents growth loops, while
+            # preserving the session lets the user decide whether to compact,
+            # switch models, or explicitly start over with /new or /reset.
             if agent_result.get("compression_exhausted") and session_entry and session_key:
+                agent_result["context_recovery_blocked"] = True
                 logger.info(
-                    "Auto-resetting session %s after compression exhaustion.",
+                    "Context recovery blocked for session %s after compression exhaustion.",
                     session_entry.session_id,
                 )
-                self.session_store.reset_session(session_key)
-                self._evict_cached_agent(session_key)
-                self._session_model_overrides.pop(session_key, None)
-                self._set_session_reasoning_override(session_key, None)
-                if hasattr(self, "_pending_model_notes"):
-                    self._pending_model_notes.pop(session_key, None)
                 response = (response or "") + (
-                    "\n\n🔄 Session auto-reset — the conversation exceeded the "
+                    "\n\n⚠️ Context recovery blocked — the conversation exceeded the "
                     "maximum context size and could not be compressed further. "
-                    "Your next message will start a fresh session."
+                    "The session was not reset. Use /compress, switch to a larger "
+                    "context model, or use /new or /reset when you want a clean session."
                 )
 
             ts = datetime.now().isoformat()
@@ -11040,6 +11041,21 @@ class GatewayRunner:
         # without reversing the user-visible ordering.
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(source, msg)
+
+        # Notify plugins about goal evaluation outcome (observer-only).
+        try:
+            from hermes_cli.plugins import invoke_hook
+            invoke_hook(
+                "post_turn_goal_evaluation",
+                session_id=sid,
+                session_entry=session_entry,
+                source=source,
+                final_response=final_response or "",
+                messages=messages or [],
+                decision=decision,
+            )
+        except Exception as exc:
+            logger.debug("goal continuation: post_turn hook failed: %s", exc)
 
         if not decision.get("should_continue"):
             return
@@ -16772,16 +16788,29 @@ class GatewayRunner:
                 with _cache_lock:
                     cached = _cache.get(session_key)
                     if cached and cached[1] == _sig:
-                        agent = cached[0]
+                        cached_agent = cached[0]
+                        cached_session_id = getattr(cached_agent, "session_id", None)
+                        if cached_session_id and cached_session_id != session_id:
+                            logger.info(
+                                "Evicting cached agent for %s: cached session %s "
+                                "does not match active session %s",
+                                session_key,
+                                cached_session_id,
+                                session_id,
+                            )
+                            _cache.pop(session_key, None)
+                        else:
+                            agent = cached_agent
                         # Refresh LRU order so the cap enforcement evicts
                         # truly-oldest entries, not the one we just used.
-                        if hasattr(_cache, "move_to_end"):
+                        if agent is not None and hasattr(_cache, "move_to_end"):
                             try:
                                 _cache.move_to_end(session_key)
                             except KeyError:
                                 pass
-                        self._init_cached_agent_for_turn(agent, _interrupt_depth)
-                        logger.debug("Reusing cached agent for session %s", session_key)
+                        if agent is not None:
+                            self._init_cached_agent_for_turn(agent, _interrupt_depth)
+                            logger.debug("Reusing cached agent for session %s", session_key)
 
             if agent is None:
                 # Config changed or first message — create fresh agent
@@ -17262,6 +17291,7 @@ class GatewayRunner:
 
             if not final_response:
                 error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
+                effective_session_id = getattr(agent_holder[0], 'session_id', session_id) if agent_holder[0] else session_id
                 return {
                     "final_response": error_msg,
                     "messages": result.get("messages", []),

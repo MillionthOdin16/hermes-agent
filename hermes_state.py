@@ -33,7 +33,10 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
+
+# ── Goal-system constants ──
+MAX_GOAL_SESSION_REDIRECTS = 5
 
 # ---------------------------------------------------------------------------
 # WAL-compatibility fallback
@@ -285,6 +288,98 @@ CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
+
+CREATE TABLE IF NOT EXISTS goal_legacy_migrations (
+    legacy_key   TEXT PRIMARY KEY,
+    goal_id      TEXT NOT NULL,
+    migrated_at  REAL NOT NULL DEFAULT 0.0,
+    source       TEXT NOT NULL DEFAULT 'unknown'
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+    goal_id         TEXT PRIMARY KEY,
+    schema_version  INTEGER NOT NULL DEFAULT 1,
+    revision        INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'active',
+    goal_text       TEXT NOT NULL DEFAULT '',
+    state_json      TEXT NOT NULL DEFAULT '{}',
+    source          TEXT DEFAULT 'unknown',
+    created_at      REAL NOT NULL DEFAULT 0.0,
+    updated_at      REAL NOT NULL DEFAULT 0.0,
+    completed_at    REAL,
+    archived_at     REAL,
+    archived_reason TEXT,
+    session_key     TEXT,
+    created_by      TEXT NOT NULL DEFAULT 'human'
+);
+
+CREATE TABLE IF NOT EXISTS goal_sessions (
+    binding_id   TEXT PRIMARY KEY,
+    goal_id      TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    session_key  TEXT,
+    started_at   REAL NOT NULL DEFAULT 0.0,
+    ended_at     REAL,
+    end_reason   TEXT,
+    redirect_to  TEXT,
+    updated_at   REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS goal_events (
+    event_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id      TEXT NOT NULL,
+    session_id   TEXT,
+    session_key  TEXT,
+    event_type   TEXT NOT NULL,
+    event_data   TEXT,
+    created_at   REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS goal_legacy_migrations (
+    legacy_key   TEXT PRIMARY KEY,
+    goal_id      TEXT NOT NULL,
+    migrated_at  REAL NOT NULL DEFAULT 0.0,
+    source       TEXT NOT NULL DEFAULT 'unknown'
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+    goal_id         TEXT PRIMARY KEY,
+    schema_version  INTEGER NOT NULL DEFAULT 1,
+    revision        INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'active',
+    goal_text       TEXT NOT NULL DEFAULT '',
+    state_json      TEXT NOT NULL DEFAULT '{}',
+    source          TEXT DEFAULT 'unknown',
+    created_at      REAL NOT NULL DEFAULT 0.0,
+    updated_at      REAL NOT NULL DEFAULT 0.0,
+    completed_at    REAL,
+    archived_at     REAL,
+    archived_reason TEXT,
+    session_key     TEXT,
+    created_by      TEXT NOT NULL DEFAULT 'human'
+);
+
+CREATE TABLE IF NOT EXISTS goal_sessions (
+    binding_id   TEXT PRIMARY KEY,
+    goal_id      TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    session_key  TEXT,
+    started_at   REAL NOT NULL DEFAULT 0.0,
+    ended_at     REAL,
+    end_reason   TEXT,
+    redirect_to  TEXT,
+    updated_at   REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS goal_events (
+    event_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id      TEXT NOT NULL,
+    session_id   TEXT,
+    session_key  TEXT,
+    event_type   TEXT NOT NULL,
+    event_data   TEXT,
+    created_at   REAL NOT NULL DEFAULT 0.0
+);
 """
 
 FTS_SQL = """
@@ -370,7 +465,7 @@ class SessionDB:
         self.db_path = db_path or DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._write_count = 0
         try:
             self._conn = sqlite3.connect(
@@ -406,6 +501,30 @@ class SessionDB:
             # ``hermes_state._set_last_init_error(None)`` explicitly.
             _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
+
+    # ── Transaction helper ──
+
+    def transaction(self) -> Transaction:
+        """Return a savepoint-based Transaction context manager.
+
+        Usage::
+
+            with db.transaction() as tx:
+                tx.execute("INSERT INTO goals ...")
+        """
+        return Transaction(self._conn, self._lock)
+
+    # ── Transaction helper ──
+
+    def transaction(self) -> Transaction:
+        """Return a savepoint-based Transaction context manager.
+
+        Usage::
+
+            with db.transaction() as tx:
+                tx.execute("INSERT INTO goals ...")
+        """
+        return Transaction(self._conn, self._lock)
 
     # ── Core write helper ──
 
@@ -620,6 +739,13 @@ class SessionDB:
             )
         except sqlite3.OperationalError as exc:
             logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
+
+        # Goal-table indexes (must run after _reconcile_columns for any
+        # goal-table column additions).
+        try:
+            _create_goal_indexes(cursor)
+        except sqlite3.OperationalError as exc:
+            logger.debug("_create_goal_indexes skipped: %s", exc)
 
         # ── Schema version bookkeeping ─────────────────────────────────
         # Bump to current so future data migrations (if any) can gate on

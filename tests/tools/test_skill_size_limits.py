@@ -2,7 +2,9 @@
 
 Agent writes (create/edit/patch/write_file) are constrained to
 MAX_SKILL_CONTENT_CHARS (100k) and MAX_SKILL_FILE_BYTES (1 MiB).
-Hand-placed and hub-installed skills have no hard limit.
+Hand-placed and hub-installed skills may be stored larger than that, but
+skill_view returns bounded excerpts so oversized skills do not inflate every
+future model request.
 """
 
 import json
