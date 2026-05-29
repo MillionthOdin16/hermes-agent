@@ -17,6 +17,17 @@ from agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
 from agent.prompt_builder import DEVELOPER_ROLE_MODELS
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall, Usage
+from utils import base_url_host_matches
+
+
+def _should_preserve_reasoning_details_for_chat(**kwargs) -> bool:
+    """Only OpenRouter's chat-completions API owns reasoning_details replay."""
+    if kwargs.get("is_openrouter"):
+        return True
+    provider_name = str(kwargs.get("provider_name") or "").strip().lower()
+    if provider_name == "openrouter":
+        return True
+    return base_url_host_matches(kwargs.get("base_url"), "openrouter.ai")
 
 
 def _build_gemini_thinking_config(model: str, reasoning_config: dict | None) -> dict | None:
@@ -145,6 +156,10 @@ class ChatCompletionsTransport(ProviderTransport):
                 "codex_reasoning_items" in msg
                 or "codex_message_items" in msg
                 or "tool_name" in msg
+                or (
+                    "reasoning_details" in msg
+                    and not _should_preserve_reasoning_details_for_chat(**kwargs)
+                )
             ):
                 needs_sanitize = True
                 break
@@ -172,6 +187,8 @@ class ChatCompletionsTransport(ProviderTransport):
             msg.pop("codex_reasoning_items", None)
             msg.pop("codex_message_items", None)
             msg.pop("tool_name", None)
+            if not _should_preserve_reasoning_details_for_chat(**kwargs):
+                msg.pop("reasoning_details", None)
             # Drop all Hermes-internal scaffolding markers (``_``-prefixed).
             # OpenAI's message schema has no ``_``-prefixed fields, so this
             # is safe and future-proofs against new markers being added.

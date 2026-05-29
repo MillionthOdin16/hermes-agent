@@ -13,6 +13,7 @@ the safety net in _run_agent discards leaked command text.
 """
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -494,3 +495,13 @@ class TestBypassWithBotnameSuffix:
 
         assert sk not in adapter._pending_messages
         assert any("handled:new" in r for r in adapter.sent_responses)
+
+
+class TestBypassThreshold:
+    """Regression coverage for long split commands flowing through batching."""
+
+    def test_bypass_threshold_constant_is_present(self):
+        source = Path("gateway/platforms/base.py").read_text(encoding="utf-8")
+
+        assert "_TEXT_BATCH_BYPASS_THRESHOLD = 3500" in source
+        assert 'len(event.text or "") < _TEXT_BATCH_BYPASS_THRESHOLD' in source
