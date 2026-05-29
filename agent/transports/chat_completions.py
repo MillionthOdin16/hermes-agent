@@ -1,4 +1,12 @@
-"""OpenAI Chat Completions transport.
+            if not keep_reasoning_details:
+                msg.pop("reasoning_details", None)                or ("reasoning_details" in msg and not keep_reasoning_details)        keep_reasoning_details = _should_preserve_reasoning_details_for_chat(**kwargs)def _should_preserve_reasoning_details_for_chat(**kwargs) -> bool:
+    """Only OpenRouter's chat-completions API owns reasoning_details replay."""
+    if kwargs.get("is_openrouter"):
+        return True
+    provider_name = str(kwargs.get("provider_name") or "").strip().lower()
+    if provider_name == "openrouter":
+        return True
+    return base_url_host_matches(kwargs.get("base_url"), "openrouter.ai")from utils import base_url_host_matches"""OpenAI Chat Completions transport.
 
 Handles the default api_mode ('chat_completions') used by ~16 OpenAI-compatible
 providers (OpenRouter, Nous, NVIDIA, Qwen, Ollama, DeepSeek, xAI, Kimi, etc.).
