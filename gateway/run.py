@@ -11605,6 +11605,21 @@ class GatewayRunner:
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(source, msg)
 
+        # Notify plugins about goal evaluation outcome (observer-only).
+        try:
+            from hermes_cli.plugins import invoke_hook
+            invoke_hook(
+                "post_turn_goal_evaluation",
+                session_id=sid,
+                session_entry=session_entry,
+                source=source,
+                final_response=final_response or "",
+                messages=messages or [],
+                decision=decision,
+            )
+        except Exception as exc:
+            logger.debug("goal continuation: post_turn hook failed: %s", exc)
+
         if not decision.get("should_continue"):
             return
 

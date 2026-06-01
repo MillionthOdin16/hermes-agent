@@ -279,16 +279,371 @@ def _resolve_cdp_override(cdp_url: str) -> str:
     return raw
 
 
+# ---------------------------------------------------------------------------
+# Local browser auto-launcher
+# ---------------------------------------------------------------------------
+#
+# When no remote override is set, the browser tool transparently launches a
+# Chromium-family browser on a local CDP port and reuses it across calls. The
+# browser is killed after ``browser.inactivity_timeout`` seconds of no
+# activity (default 120s) so resources don't sit idle; the next use re-launches
+# it. State lives in a module-level dict keyed by CDP port so multiple browser
+# instances (e.g. for parallel subagents) don't collide.
+
+_local_browser_lock = threading.Lock()
+_local_browser_state: dict = {}  # port -> {pid, launched_at, last_activity, url, process}
+
+
+def _is_local_browser_alive(state: dict) -> bool:
+    """Return True if the auto-launched browser process is still running."""
+    proc = state.get("process")
+    if proc is None:
+        return False
+    try:
+        return proc.poll() is None
+    except Exception:
+        return False
+
+
+def _read_local_browser_config() -> tuple[bool, int, str, list[str]]:
+    """Return (auto_launch, cdp_port, binary_override, extra_args) from config.
+
+    Defaults: auto_launch=True, cdp_port=9222, binary_override="",
+    extra_args=[].
+    """
+    try:
+        from hermes_cli.config import read_raw_config
+
+        cfg = read_raw_config()
+        browser_cfg = cfg.get("browser", {}) if isinstance(cfg, dict) else {}
+        local = browser_cfg.get("local", {}) if isinstance(browser_cfg, dict) else {}
+        if not isinstance(local, dict):
+            return True, 9222, "", []
+        auto_launch = bool(local.get("auto_launch", True))
+        try:
+            cdp_port = int(local.get("cdp_port") or 9222)
+            if cdp_port <= 0 or cdp_port > 65535:
+                cdp_port = 9222
+        except (TypeError, ValueError):
+            cdp_port = 9222
+        binary = str(local.get("binary", "") or "").strip()
+        raw_extra = local.get("extra_args", [])
+        if not isinstance(raw_extra, list):
+            raw_extra = []
+        extra_args = [str(a) for a in raw_extra if isinstance(a, (str, int))]
+        return auto_launch, cdp_port, binary, extra_args
+    except Exception as e:
+        logger.debug("Could not read browser.local.* config: %s", e)
+        return True, 9222, "", []
+
+
+def _read_inactivity_timeout() -> int:
+    """Return browser.inactivity_timeout in seconds, default 120."""
+    try:
+        from hermes_cli.config import read_raw_config
+
+        cfg = read_raw_config()
+        browser_cfg = cfg.get("browser", {}) if isinstance(cfg, dict) else {}
+        raw = browser_cfg.get("inactivity_timeout", 120) if isinstance(browser_cfg, dict) else 120
+        try:
+            seconds = int(raw)
+            if seconds < 0:
+                seconds = 120
+        except (TypeError, ValueError):
+            seconds = 120
+        return seconds
+    except Exception:
+        return 120
+
+
+def _maybe_kill_idle_local_browser(port: int) -> None:
+    """Kill the auto-launched local browser if it has been idle too long."""
+    state = _local_browser_state.get(port)
+    if not state:
+        return
+    last_activity = state.get("last_activity", 0.0)
+    if last_activity <= 0:
+        return
+    timeout = _read_inactivity_timeout()
+    if timeout <= 0:
+        return  # 0 = never expire
+    idle_for = time.monotonic() - last_activity
+    if idle_for < timeout:
+        return
+    proc = state.get("process")
+    if proc is not None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.debug("Failed to terminate idle local browser (port=%s): %s", port, e)
+    _local_browser_state.pop(port, None)
+    logger.info("Killed idle local browser on port %s after %ss", port, int(idle_for))
+
+
+def _ensure_local_browser_running() -> str:
+    """Launch a local Chromium-family browser on the configured CDP port if needed.
+
+    Idempotent. Returns the normalized CDP URL (``http://127.0.0.1:<port>``)
+    once the browser is reachable, or empty string if auto-launch is disabled
+    or no browser binary was found.
+    """
+    auto_launch, port, binary_override, extra_args = _read_local_browser_config()
+    if not auto_launch:
+        return ""
+    url = f"http://127.0.0.1:{port}"
+    with _local_browser_lock:
+        state = _local_browser_state.get(port)
+        if state and _is_local_browser_alive(state):
+            # Refresh the "last activity" stamp so the inactivity timer resets
+            # on every successful reuse.
+            state["last_activity"] = time.monotonic()
+            return url
+        # Either no state, or the previous process exited. Reclaim if needed.
+        _maybe_kill_idle_local_browser(port)
+        # Pick a binary. Use override if set, else fall through to the shared
+        # try_launch_chrome_debug helper which auto-detects Chrome/Chromium/Edge
+        # on PATH and at known install locations.
+        from hermes_cli.browser_connect import (
+            chrome_debug_data_dir,
+            try_launch_chrome_debug,
+        )
+
+        try:
+            os.makedirs(chrome_debug_data_dir(), exist_ok=True)
+        except Exception as e:
+            # In sandboxed test environments or read-only homes, we may not be
+            # able to create the chrome-debug data dir. Treat that as
+            # "no local browser available" rather than crashing.
+            logger.debug("Could not create chrome-debug data dir: %s", e)
+            return ""
+        # Two launch paths:
+        #
+        # 1. User-supplied ``binary`` override (e.g. ``binary: /opt/google/chrome/chrome``)
+        #    -> use the inline Popen path so we hold the Popen handle and can
+        #    terminate cleanly on inactivity_timeout. The binary receives the
+        #    extra_args verbatim.
+        #
+        # 2. Auto-detected Chromium via the shared ``try_launch_chrome_debug``
+        #    helper. On RPM-based distros the helper invokes a wrapper script
+        #    that reads ``CHROMIUM_USER_FLAGS`` from env, so we inject
+        #    ``extra_args`` via that env var (the wrapper is responsible for
+        #    forwarding them to the real binary).
+        launched = False
+        if binary_override and os.path.isfile(binary_override):
+            try:
+                proc = subprocess.Popen(
+                    [
+                        binary_override,
+                        f"--remote-debugging-port={port}",
+                        f"--user-data-dir={chrome_debug_data_dir()}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        *extra_args,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                _local_browser_state[port] = {
+                    "process": proc,
+                    "pid": proc.pid,
+                    "launched_at": time.monotonic(),
+                    "last_activity": time.monotonic(),
+                    "url": url,
+                }
+                launched = True
+            except Exception as e:
+                logger.debug(
+                    "Failed to launch user-specified browser %s: %s", binary_override, e
+                )
+        if not launched:
+            previous_chromium_flags = os.environ.get("CHROMIUM_USER_FLAGS")
+            if extra_args:
+                os.environ["CHROMIUM_USER_FLAGS"] = " ".join(extra_args)
+            try:
+                launched = try_launch_chrome_debug(port=port)
+            finally:
+                if previous_chromium_flags is None:
+                    os.environ.pop("CHROMIUM_USER_FLAGS", None)
+                else:
+                    os.environ["CHROMIUM_USER_FLAGS"] = previous_chromium_flags
+            if launched:
+                # The helper launched a process via its own Popen; we don't
+                # hold the handle so we can't terminate it precisely. Best-
+                # effort pkill on inactivity-timeout instead.
+                _local_browser_state[port] = {
+                    "process": None,
+                    "pid": None,
+                    "launched_at": time.monotonic(),
+                    "last_activity": time.monotonic(),
+                    "url": url,
+                }
+        if not launched:
+            logger.debug("No Chromium-family browser found for auto-launch on port %s", port)
+            return ""
+    # Wait for the debug endpoint to come up. Outside the lock so concurrent
+    # callers don't all spin in parallel.
+    from hermes_cli.browser_connect import is_browser_debug_ready
+
+    for _ in range(20):
+        if is_browser_debug_ready(url, timeout=0.5):
+            return url
+        time.sleep(0.25)
+    logger.warning("Local browser launched but CDP endpoint %s is not responding", url)
+    return ""
+
+
+def _stop_local_browser_on_port(port: int) -> bool:
+    """Force-stop the auto-launched local browser on the given port. No-op if not running."""
+    with _local_browser_lock:
+        state = _local_browser_state.pop(port, None)
+        if not state:
+            return False
+        proc = state.get("process")
+        if proc is not None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return True
+            except Exception as e:
+                logger.debug("Failed to stop local browser on port %s: %s", port, e)
+                return False
+        # No Popen handle (try_launch_chrome_debug launched it). Best-effort:
+        # pkill the chromium process tree owned by the chrome-debug data dir.
+        try:
+            import shutil
+            import signal
+
+            pk = shutil.which("pkill")
+            if pk:
+                subprocess.run(
+                    [pk, "-f", f"remote-debugging-port={port}"],
+                    timeout=3,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+        except Exception:
+            pass
+        return False
+
+
+def _local_browser_status() -> dict:
+    """Return a dict describing the current local browser state for /browser status."""
+    with _local_browser_lock:
+        auto_launch, port, binary_override, extra_args = _read_local_browser_config()
+        state = _local_browser_state.get(port)
+        if state and _is_local_browser_alive(state):
+            return {
+                "mode": "local",
+                "url": state.get("url") or f"http://127.0.0.1:{port}",
+                "auto_launch": auto_launch,
+                "binary_override": binary_override or None,
+                "extra_args": extra_args or None,
+                "last_activity_age_s": int(time.monotonic() - state.get("last_activity", time.monotonic())),
+            }
+        return {
+            "mode": "local",
+            "url": f"http://127.0.0.1:{port}",
+            "auto_launch": auto_launch,
+            "binary_override": binary_override or None,
+            "extra_args": extra_args or None,
+            "last_activity_age_s": None,
+        }
+
+
+# Background sweeper: every ``inactivity_timeout / 4`` seconds (min 5s, max 30s)
+# we check whether the auto-launched local browser has been idle past the
+# configured timeout and kill it. A daemon thread, started lazily on first
+# browser use, so it costs nothing on machines where the browser never runs.
+_sweeper_thread: "threading.Thread | None" = None
+_sweeper_started = False
+
+
+def _start_inactivity_sweeper_once() -> None:
+    global _sweeper_thread, _sweeper_started
+    with _local_browser_lock:
+        if _sweeper_started:
+            return
+        _sweeper_started = True
+
+    def _run() -> None:
+        while True:
+            try:
+                timeout = _read_inactivity_timeout()
+                if timeout > 0:
+                    sleep_for = max(5, min(30, timeout // 4))
+                else:
+                    sleep_for = 30
+                time.sleep(sleep_for)
+                with _local_browser_lock:
+                    ports = list(_local_browser_state.keys())
+                for port in ports:
+                    _maybe_kill_idle_local_browser(port)
+            except Exception as e:  # pragma: no cover - defensive
+                logger.debug("Local browser sweeper iteration failed: %s", e)
+
+    _sweeper_thread = threading.Thread(
+        target=_run, name="browser-local-sweeper", daemon=True
+    )
+    _sweeper_thread.start()
+
+
+# Kick the sweeper on first call into the auto-launcher.
+_original_ensure = _ensure_local_browser_running
+
+
+def _ensure_local_browser_running_with_sweeper() -> str:
+    _start_inactivity_sweeper_once()
+    return _original_ensure()
+
+
+# Replace the symbol so the rest of the module picks up the wrapper.
+_ensure_local_browser_running = _ensure_local_browser_running_with_sweeper
+
+
+def _stop_all_local_browsers() -> None:
+    """Kill any auto-launched local browsers. Called on hermes shutdown."""
+    with _local_browser_lock:
+        ports = list(_local_browser_state.keys())
+    for port in ports:
+        _stop_local_browser_on_port(port)
+
+
+# Register atexit so local browsers don't leak past hermes shutdown.
+import atexit as _atexit
+
+_atexit.register(_stop_all_local_browsers)
+
+
 def _get_cdp_override() -> str:
     """Return a normalized CDP URL override, or empty string.
 
     Precedence is:
     1. ``BROWSER_CDP_URL`` env var (live override from ``/browser connect``)
     2. ``browser.cdp_url`` in config.yaml (persistent config)
+    3. ``browser.remote.url`` in config.yaml (persistent remote target)
+    4. Auto-launched local Chromium on ``browser.local.cdp_port`` (default 9222)
 
-    When either is set, we skip both Browserbase and the local headless
-    launcher and connect directly to the supplied Chrome DevTools Protocol
-    endpoint.
+    When the result of step 4 (auto-launch) is returned, the launch is
+    idempotent — once the local browser is up, subsequent calls just return
+    the same URL. The auto-launched process is killed after
+    ``browser.inactivity_timeout`` seconds of no activity; the next
+    ``browser_navigate`` re-launches it.
     """
     env_override = os.environ.get("BROWSER_CDP_URL", "").strip()
     if env_override:
@@ -300,11 +655,20 @@ def _get_cdp_override() -> str:
         cfg = read_raw_config()
         browser_cfg = cfg.get("browser", {})
         if isinstance(browser_cfg, dict):
-            return _resolve_cdp_override(str(browser_cfg.get("cdp_url", "") or ""))
+            explicit = _resolve_cdp_override(str(browser_cfg.get("cdp_url", "") or ""))
+            if explicit:
+                return explicit
+            remote_block = browser_cfg.get("remote", {})
+            if isinstance(remote_block, dict):
+                remote_url = _resolve_cdp_override(str(remote_block.get("url", "") or ""))
+                if remote_url:
+                    return remote_url
     except Exception as e:
         logger.debug("Could not read browser.cdp_url from config: %s", e)
 
-    return ""
+    # Fall through to the local auto-launcher so the browser "just works"
+    # on a fresh machine with no cloud backend configured.
+    return _ensure_local_browser_running() or ""
 
 
 def _get_dialog_policy_config() -> Tuple[str, float]:

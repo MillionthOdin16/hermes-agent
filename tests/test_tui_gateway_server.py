@@ -4365,12 +4365,29 @@ def test_browser_manage_status_falls_back_to_config_cdp_url(monkeypatch):
     fake_cfg = types.SimpleNamespace(
         read_raw_config=lambda: {"browser": {"cdp_url": "http://lan:9222"}}
     )
-    with patch.dict(sys.modules, {"hermes_cli.config": fake_cfg}):
+    # Stub out _local_browser_status so the test stays hermetic — the real
+    # implementation reads from the live process, which this test does not
+    # exercise.
+    fake_status = types.SimpleNamespace(
+        _local_browser_status=lambda: {
+            "mode": "local",
+            "url": "http://127.0.0.1:9222",
+            "auto_launch": True,
+            "binary_override": None,
+            "last_activity_age_s": None,
+        }
+    )
+    with patch.dict(sys.modules, {"hermes_cli.config": fake_cfg}), \
+         patch.dict(sys.modules, {"tools.browser_tool": fake_status}):
         resp = server.handle_request(
             {"id": "1", "method": "browser.manage", "params": {"action": "status"}}
         )
 
-    assert resp["result"] == {"connected": True, "url": "http://lan:9222"}
+    assert resp["result"]["connected"] is True
+    assert resp["result"]["url"] == "http://lan:9222"
+    # The local-browser info is included so the TUI can render the
+    # auto-launcher state alongside the active remote URL.
+    assert resp["result"]["local"]["mode"] == "local"
 
 
 def test_browser_manage_status_does_not_call_get_cdp_override(monkeypatch):

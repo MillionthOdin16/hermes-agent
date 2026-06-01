@@ -9369,6 +9369,49 @@ class HermesCLI:
                 print("Browser is not connected to a live Chromium-family browser (already using default mode)")
                 print()
 
+        elif sub == "local":
+            # Switch back to the local auto-launched browser. Clears the
+            # BROWSER_CDP_URL override, kills the CDP supervisor, and tells
+            # the user how to trigger a launch.
+            if current:
+                os.environ.pop("BROWSER_CDP_URL", None)
+            try:
+                from tools.browser_tool import cleanup_all_browsers, _stop_cdp_supervisor
+                _stop_cdp_supervisor("default")
+                cleanup_all_browsers()
+            except Exception:
+                pass
+            print()
+            print("🌐 Browser set to local mode (auto-launch)")
+            print("   First browser_navigate will launch a Chromium-family browser on the configured port.")
+            print("   Use /browser status to check the local browser state, /browser remote <url> to switch back.")
+            print()
+            if hasattr(self, '_pending_input'):
+                self._pending_input.put(
+                    "[System note: The user invoked /browser local. The browser tools are back in local "
+                    "auto-launch mode. The next browser_navigate will transparently launch a local "
+                    "Chromium-family browser on the configured CDP port and reuse it across turns until "
+                    "inactivity_timeout expires.]"
+                )
+
+        elif sub.startswith("remote"):
+            # /browser remote <url>  — session-scoped remote override, doesn't
+            # touch config.yaml. Functionally equivalent to /browser connect
+            # but expresses intent more clearly when the user is in a
+            # "I'm using a remote browser" mindset.
+            connect_parts = cmd.strip().split(None, 2)  # ["/browser", "remote", "url"]
+            if len(connect_parts) < 3 or not connect_parts[2].strip():
+                print()
+                print("⚠ Usage: /browser remote <cdp_url>")
+                print("  Example: /browser remote http://100.64.215.95:9222")
+                print("  This is a session-scoped override (not written to config.yaml).")
+                print("  Use `hermes config set browser.remote.url <url>` to make it persistent.")
+                print()
+                return
+            # Reuse the connect logic by rewriting the cmd in-place.
+            cmd = f"/browser connect {connect_parts[2].strip()}"
+            return self._handle_browser_command(cmd)
+
         elif sub == "status":
             print()
             if current:
@@ -9390,41 +9433,70 @@ class HermesCLI:
                 except (OSError, Exception):
                     print("   Status: ⚠ not reachable (browser may not be running)")
             else:
+                # No in-session remote override. Precedence for status display:
+                # 1. Cloud provider (Browserbase / Browser Use / Firecrawl)
+                # 2. Persistent remote URL in config.yaml
+                # 3. Local auto-launcher state
+                cloud_provider = None
                 try:
                     from tools.browser_tool import _get_cloud_provider
-                    provider = _get_cloud_provider()
+                    cloud_provider = _get_cloud_provider()
                 except Exception:
-                    provider = None
+                    cloud_provider = None
 
-                if provider is not None:
-                    print(f"🌐 Browser: {provider.provider_name()} (cloud)")
+                if cloud_provider is not None:
+                    print(f"🌐 Browser: {cloud_provider.provider_name()} (cloud)")
                 else:
-                    # Show engine info for local mode
+                    persistent_remote = ""
                     try:
-                        from tools.browser_tool import _get_browser_engine
-                        engine = _get_browser_engine()
+                        from hermes_cli.config import read_raw_config
+                        cfg = read_raw_config()
+                        browser_cfg = cfg.get("browser", {}) if isinstance(cfg, dict) else {}
+                        remote_block = browser_cfg.get("remote", {}) if isinstance(browser_cfg, dict) else {}
+                        persistent_remote = str(remote_block.get("url", "") or "").strip()
                     except Exception:
-                        engine = "auto"
-                    if engine == "lightpanda":
-                        print("🌐 Browser: local Lightpanda (agent-browser --engine lightpanda)")
-                        print("   ⚡ Lightpanda: faster navigation, no screenshot support")
-                        print("   Automatic Chromium fallback for screenshots and failed commands")
-                    elif engine == "chrome":
-                        print("🌐 Browser: local headless Chromium (agent-browser --engine chrome)")
+                        persistent_remote = ""
+
+                    if persistent_remote:
+                        print("🌐 Browser: persistent remote target set in config.yaml")
+                        print(f"   Endpoint: {persistent_remote}")
                     else:
-                        print("🌐 Browser: local headless Chromium (agent-browser)")
+                        try:
+                            from tools.browser_tool import _local_browser_status
+                            local = _local_browser_status()
+                        except Exception:
+                            local = {"auto_launch": True, "url": "http://127.0.0.1:9222", "last_activity_age_s": None}
+                        print("🌐 Browser: local (auto-launch)")
+                        print(f"   Endpoint: {local.get('url', 'http://127.0.0.1:9222')}")
+                        if local.get("binary_override"):
+                            print(f"   Binary:   {local['binary_override']} (override)")
+                        if not local.get("auto_launch", True):
+                            print("   Auto-launch disabled in config (browser.local.auto_launch=false)")
+                        elif local.get("last_activity_age_s") is not None:
+                            print(f"   Status:   ✓ running (last activity {local['last_activity_age_s']}s ago)")
+                        else:
+                            print("   Status:   ⏸  not running (will launch on first browser_navigate)")
             print()
-            print("   /browser connect      — connect to your live Chromium-family browser")
-            print("   /browser disconnect   — revert to default")
+            print("   /browser connect [url]  — connect to a remote CDP browser (session-only)")
+            print("   /browser remote <url>   — alias for /browser connect")
+            print("   /browser local          — switch back to local auto-launch")
+            print("   /browser disconnect     — clear session remote override")
+            print("   /browser status         — show current state")
             print()
 
         else:
             print()
-            print("Usage: /browser connect|disconnect|status")
+            print("Usage: /browser connect|remote|local|disconnect|status [url]")
             print()
-            print("   connect      Connect browser tools to your live Chromium-family browser session")
-            print("   disconnect   Revert to default browser backend")
-            print("   status       Show current browser mode")
+            print("   connect <url>  Connect browser tools to a live Chromium-family CDP browser (session-only)")
+            print("   remote <url>   Alias for `connect`; explicit 'use a remote browser' intent")
+            print("   local          Switch back to the local auto-launch mode")
+            print("   disconnect     Clear the session remote override (alias for /browser local)")
+            print("   status         Show current browser mode, endpoint, and reachability")
+            print()
+            print("Default mode is local: the first browser_navigate launches a local Chromium")
+            print("on the configured CDP port and reuses it across turns. To make a remote")
+            print("target persistent, set `browser.remote.url` in config.yaml.")
             print()
 
     # ────────────────────────────────────────────────────────────────

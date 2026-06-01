@@ -7309,10 +7309,28 @@ def _(rid, params: dict) -> dict:
 
     if action == "status":
         url = _resolve_browser_cdp_url()
-        return _ok(rid, {"connected": bool(url), "url": url})
+        local = None
+        try:
+            from tools.browser_tool import _local_browser_status
+
+            local = _local_browser_status()
+        except Exception:
+            local = None
+        payload: dict = {"connected": bool(url), "url": url}
+        if local is not None:
+            payload["local"] = local
+        return _ok(rid, payload)
 
     if action == "disconnect":
         return _browser_disconnect(rid)
+
+    if action == "local":
+        # Switch back to local auto-launch mode: clear the env override, reap.
+        return _browser_disconnect(rid)
+
+    if action == "remote":
+        # Alias for connect: explicit "use a remote browser" intent.
+        return _browser_connect(rid, params)
 
     if action != "connect":
         return _err(rid, 4015, f"unknown action: {action}")

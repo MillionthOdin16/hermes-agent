@@ -10,8 +10,11 @@ never saw verdicts. This test locks in the fix.
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -90,6 +93,7 @@ def _make_runner_with_adapter(session_id: str = None):
     runner.session_store = MagicMock()
     runner.session_store.get_or_create_session.return_value = session_entry
     runner.session_store._generate_session_key.return_value = build_session_key(src)
+    runner.hooks = SimpleNamespace(emit_collect=MagicMock(return_value=[]))
 
     adapter = _RecordingAdapter()
     runner.adapters[Platform.TELEGRAM] = adapter
@@ -102,18 +106,40 @@ async def test_goal_verdict_done_sent_via_adapter_send(hermes_home):
     the user through the adapter's ``send()`` method."""
     runner, adapter, session_entry, src = _make_runner_with_adapter()
 
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import GoalManager, ChecklistItem, save_goal
 
     mgr = GoalManager(session_entry.session_id)
-    mgr.set("ship the feature")
+    state = mgr.set("ship the feature")
+    state.decomposed = True
+    state.checklist = [
+        ChecklistItem(
+            text="Ship the feature", status="pending",
+            added_by="judge", added_at=time.time(),
+        )
+    ]
+    save_goal(session_entry.session_id, state)
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("done", "the feature shipped", False)):
+    fake_resp = MagicMock()
+    fake_resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                content=json.dumps({
+                    "updates": [{"index": 1, "status": "done", "reason": "the feature shipped"}],
+                    "new_items": [],
+                    "reason": "the feature shipped",
+                }),
+                tool_calls=[],
+            )
+        )
+    ]
+
+    with patch("agent.auxiliary_client.call_llm", return_value=fake_resp), \
+         patch("hermes_cli.goals._get_judge_client", return_value=(MagicMock(), "mock-model")):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
             final_response="I shipped the feature.",
         )
-        # fire-and-forget create_task — give the loop a tick
         await asyncio.sleep(0.05)
 
     assert len(adapter.sends) == 1, f"expected 1 send, got {len(adapter.sends)}: {adapter.sends}"
@@ -131,12 +157,33 @@ async def test_goal_verdict_continue_enqueues_continuation(hermes_home):
     proceeds on the next turn."""
     runner, adapter, session_entry, src = _make_runner_with_adapter()
 
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import GoalManager, save_goal, ChecklistItem, ITEM_PENDING, ADDED_BY_JUDGE
 
     mgr = GoalManager(session_entry.session_id)
-    mgr.set("polish the docs")
+    state = mgr.set("polish the docs")
+    state.decomposed = True
+    state.checklist = [
+        ChecklistItem(text="Polish the docs", status=ITEM_PENDING, added_by=ADDED_BY_JUDGE, added_at=time.time()),
+    ]
+    save_goal(session_entry.session_id, state)
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "still needs work", False)):
+    continue_resp = MagicMock()
+    continue_resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                content=json.dumps({
+                    "updates": [],
+                    "pending_reasons": [{"index": 1, "rejection_reason": "still needs work"}],
+                    "new_items": [],
+                    "reason": "not enough progress",
+                }),
+                tool_calls=[],
+            )
+        )
+    ]
+
+    with patch("agent.auxiliary_client.call_llm", return_value=continue_resp), \
+         patch("hermes_cli.goals._get_judge_client", return_value=(MagicMock(), "mock-model")):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
@@ -161,6 +208,7 @@ async def test_goal_verdict_budget_exhausted_sends_pause(hermes_home):
 
     mgr = GoalManager(session_entry.session_id, default_max_turns=2)
     state = mgr.set("tiny goal", max_turns=2)
+    state.decomposed = True
     state.turns_used = 2
     save_goal(session_entry.session_id, state)
 

@@ -118,6 +118,7 @@ class TestEmptyResponseSkip:
         """Whitespace-only replies skip judging (transient failure guard)."""
         sid = f"sid-empty-{uuid.uuid4().hex}"
         cli, mgr = _make_cli_with_goal(sid)
+        mgr.state.decomposed = True
         cli._last_turn_interrupted = False
         cli.conversation_history = [
             {"role": "user", "content": "go"},

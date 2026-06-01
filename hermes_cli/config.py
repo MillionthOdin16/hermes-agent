@@ -945,6 +945,28 @@ DEFAULT_CONFIG = {
         "engine": "auto",
         "auto_local_for_private_urls": True,  # When a cloud provider is set, auto-spawn local Chromium for LAN/localhost URLs instead of sending them to the cloud
         "cdp_url": "",  # Optional persistent CDP endpoint for attaching to an existing Chromium/Chrome
+        # Local browser defaults — used when no remote override is set and no
+        # BROWSER_CDP_URL env var is present. The first browser_navigate in a
+        # session auto-launches a Chromium-family browser with --remote-debugging-port
+        # on the configured port, then reuses it across turns. After
+        # inactivity_timeout seconds of no browser activity, the local instance
+        # is killed and re-launched on next use.
+        "local": {
+            "auto_launch": True,  # When true, launch a local Chromium on first browser_navigate
+            "cdp_port": 9222,     # CDP port for the auto-launched local browser
+            "binary": "",         # Override path to Chromium/Chrome/Edge binary (else auto-detect)
+            "extra_args": [],     # Extra Chromium CLI flags (e.g. ["--no-sandbox", "--disable-dev-shm-usage"])
+                                  # Useful in rootless containers / CI / VMs where the SUID sandbox
+                                  # is unavailable or shared memory is restricted.
+        },
+        # Remote browser target. When set, the remote URL is preferred over the
+        # local auto-launcher for the entire session. /browser remote <url>
+        # sets the in-session target without touching this block; /browser local
+        # clears the in-session target and falls back to this block, then to
+        # the local auto-launcher.
+        "remote": {
+            "url": "",            # Persistent remote CDP URL (e.g. http://100.64.x.x:9222)
+        },
         # CDP supervisor — dialog + frame detection via a persistent WebSocket.
         # Active only when a CDP-capable backend is attached (Browserbase or
         # local Chrome via /browser connect). See
