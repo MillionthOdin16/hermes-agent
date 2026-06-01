@@ -104,6 +104,7 @@ _IMAGE_TOKEN_ESTIMATE = 1600
 # for tail-cut decisions.
 _IMAGE_CHAR_EQUIVALENT = _IMAGE_TOKEN_ESTIMATE * _CHARS_PER_TOKEN
 _SUMMARY_FAILURE_COOLDOWN_SECONDS = 600
+DUPLICATE_TOOL_OUTPUT_PLACEHOLDER = "[Duplicate tool output — same content as a more recent call]"
 
 # Hard ceiling for the deterministic summary-failure handoff.  The fallback is
 # only meant to preserve continuity anchors from the dropped window, not to
@@ -569,10 +570,10 @@ class ContextCompressor(ContextEngine):
         self.provider = provider
         self.api_mode = api_mode
         self.context_length = context_length
-        self.threshold_tokens = max(
-            int(context_length * self.threshold_percent),
-            MINIMUM_CONTEXT_LENGTH,
-        )
+        threshold = int(context_length * self.threshold_percent)
+        if self.threshold_tokens_cap > 0:
+            threshold = min(threshold, self.threshold_tokens_cap)
+        self.threshold_tokens = max(threshold, MINIMUM_CONTEXT_LENGTH)
         # Recalculate token budgets for the new context length so the
         # compressor stays calibrated after a model switch (e.g. 200K → 32K).
         target_tokens = int(self.threshold_tokens * self.summary_target_ratio)
@@ -596,6 +597,7 @@ class ContextCompressor(ContextEngine):
         provider: str = "",
         api_mode: str = "",
         abort_on_summary_failure: bool = False,
+        threshold_tokens_cap: int = 0,
     ):
         self.model = model
         self.base_url = base_url
@@ -603,6 +605,7 @@ class ContextCompressor(ContextEngine):
         self.provider = provider
         self.api_mode = api_mode
         self.threshold_percent = threshold_percent
+        self.threshold_tokens_cap = threshold_tokens_cap
         self.protect_first_n = protect_first_n
         self.protect_last_n = protect_last_n
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
@@ -750,6 +753,42 @@ class ContextCompressor(ContextEngine):
     # ------------------------------------------------------------------
     # Tool output pruning (cheap pre-pass, no LLM call)
     # ------------------------------------------------------------------
+
+    def dedupe_duplicate_tool_results(
+        self,
+        messages: List[Dict[str, Any]],
+        min_chars: int = 200,
+    ) -> tuple[List[Dict[str, Any]], int]:
+        """Replace older exact-duplicate text tool results with a back-reference.
+
+        Keeps the newest full copy so the model can still inspect the output
+        without paying for repeated identical payloads on every later request.
+        """
+        if not messages:
+            return messages, 0
+
+        result = [m.copy() for m in messages]
+        content_hashes: dict[str, tuple[int, str]] = {}
+        pruned = 0
+        for i in range(len(result) - 1, -1, -1):
+            msg = result[i]
+            if msg.get("role") != "tool":
+                continue
+            content = msg.get("content") or ""
+            if not isinstance(content, str):
+                continue
+            if len(content) < min_chars:
+                continue
+            if content.startswith("[Duplicate tool output"):
+                continue
+            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+            if h in content_hashes:
+                result[i] = {**msg, "content": DUPLICATE_TOOL_OUTPUT_PLACEHOLDER}
+                pruned += 1
+            else:
+                content_hashes[h] = (i, msg.get("tool_call_id", "?"))
+
+        return (result, pruned) if pruned else (messages, 0)
 
     def _prune_old_tool_results(
         self, messages: List[Dict[str, Any]], protect_tail_count: int,

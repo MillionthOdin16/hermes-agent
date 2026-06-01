@@ -30,6 +30,7 @@ import inspect
 import json
 import logging
 import os
+import queue
 import re
 import shlex
 import sys
@@ -1542,7 +1543,7 @@ def _format_gateway_process_notification(evt: dict) -> "str | None":
         _out = evt.get("output", "")
         _sup = evt.get("suppressed", 0)
         text = (
-            f"[IMPORTANT: Background process {_sid} matched "
+            f"[system] [IMPORTANT: Background process {_sid} matched "
             f"watch pattern \"{_pat}\".\n"
             f"Command: {_cmd}\n"
             f"Matched output:\n{_out}"
@@ -2734,7 +2735,10 @@ class GatewayRunner:
         suppressing them.
         """
         text = getattr(event_or_text, "text", event_or_text) or ""
-        return str(text).startswith("[Continuing toward your standing goal]\nGoal:")
+        normalized = str(text)
+        if normalized.startswith("[system] "):
+            normalized = normalized[len("[system] "):]
+        return normalized.startswith("[Continuing toward your standing goal]\nGoal:")
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session.
@@ -7359,12 +7363,9 @@ class GatewayRunner:
                     return "Usage: /queue <prompt>"
                 adapter = self.adapters.get(source.platform)
                 if adapter:
-                    queued_event = MessageEvent(
+                    queued_event = event.derive(
                         text=queued_text,
                         message_type=MessageType.TEXT,
-                        source=event.source,
-                        message_id=event.message_id,
-                        channel_prompt=event.channel_prompt,
                     )
                     self._enqueue_fifo(_quick_key, queued_event, adapter)
                 depth = self._queue_depth(_quick_key, adapter=self.adapters.get(source.platform))
@@ -7381,17 +7382,21 @@ class GatewayRunner:
                 steer_text = event.get_command_args().strip()
                 if not steer_text:
                     return "Usage: /steer <prompt>"
+                # Prepend reply context so the agent sees what the user was
+                # replying to — covers the running-agent steer() path where
+                # text goes directly into the tool-result context.
+                _steer_reply = getattr(event, "reply_to_text", None)
+                if _steer_reply and getattr(event, "reply_to_message_id", None):
+                    _steer_snippet = _steer_reply[:500]
+                    steer_text = f'[Replying to: "{_steer_snippet}"]\n\n{steer_text}'
                 running_agent = self._running_agents.get(_quick_key)
                 if running_agent is _AGENT_PENDING_SENTINEL:
                     # Agent hasn't started yet — queue as turn-boundary fallback.
                     adapter = self.adapters.get(source.platform)
                     if adapter:
-                        queued_event = MessageEvent(
+                        queued_event = event.derive(
                             text=steer_text,
                             message_type=MessageType.TEXT,
-                            source=event.source,
-                            message_id=event.message_id,
-                            channel_prompt=event.channel_prompt,
                         )
                         adapter._pending_messages[_quick_key] = queued_event
                     return "Agent still starting — /steer queued for the next turn."
@@ -7408,12 +7413,9 @@ class GatewayRunner:
                 # Running agent is missing or lacks steer() — fall back to queue.
                 adapter = self.adapters.get(source.platform)
                 if adapter:
-                    queued_event = MessageEvent(
+                    queued_event = event.derive(
                         text=steer_text,
                         message_type=MessageType.TEXT,
-                        source=event.source,
-                        message_id=event.message_id,
-                        channel_prompt=event.channel_prompt,
                     )
                     adapter._pending_messages[_quick_key] = queued_event
                 return "No active agent — /steer queued for the next turn."
@@ -8086,22 +8088,26 @@ class GatewayRunner:
                     _final_text = str(_agent_result.get("final_response") or "")
                 elif isinstance(_agent_result, str):
                     _final_text = _agent_result
-                # Skip for empty responses (interrupted / errored) — the
-                # judge would almost always say "continue" and we'd loop
-                # on error. Let the user drive the next turn.
-                if _final_text.strip():
-                    try:
-                        session_entry = self.session_store.get_or_create_session(source)
-                    except Exception:
-                        session_entry = None
-                    if session_entry is not None:
-                        await self._post_turn_goal_continuation(
-                            session_entry=session_entry,
-                            source=source,
-                            final_response=_final_text,
-                        )
+                # Empty / errored responses: the agent may have hit a
+                # transient failure (model error, timeout, stream drop).
+                # Killing the goal loop on empty output creates a silent
+                # dead-end.  Enqueue a minimal continuation so the loop
+                # retries on the next turn; the turn budget is the real
+                # backstop for persistent failures.
+                if not _final_text.strip():
+                    _final_text = "[empty response — agent hit a transient error, retrying]"
+                try:
+                    session_entry = self.session_store.get_or_create_session(source)
+                except Exception:
+                    session_entry = None
+                if session_entry is not None:
+                    await self._post_turn_goal_continuation(
+                        session_entry=session_entry,
+                        source=source,
+                        final_response=_final_text,
+                    )
             except Exception as _goal_exc:
-                logger.debug("goal continuation hook failed: %s", _goal_exc)
+                logger.warning("goal continuation hook failed: %s", _goal_exc)
             return _agent_result
         finally:
             # If _run_agent replaced the sentinel with a real agent and
@@ -9266,25 +9272,21 @@ class GatewayRunner:
                     session_entry.session_id,
                 )
 
-            # When compression is exhausted, the session is permanently too
-            # large to process.  Auto-reset it so the next message starts
-            # fresh instead of replaying the same oversized context in an
-            # infinite fail loop.  (#9893)
+            # When compression is exhausted, do not silently rotate the session.
+            # Skipping transcript persistence above prevents growth loops, while
+            # preserving the session lets the user decide whether to compact,
+            # switch models, or explicitly start over with /new or /reset.
             if agent_result.get("compression_exhausted") and session_entry and session_key:
+                agent_result["context_recovery_blocked"] = True
                 logger.info(
-                    "Auto-resetting session %s after compression exhaustion.",
+                    "Context recovery blocked for session %s after compression exhaustion.",
                     session_entry.session_id,
                 )
-                self.session_store.reset_session(session_key)
-                self._evict_cached_agent(session_key)
-                self._session_model_overrides.pop(session_key, None)
-                self._set_session_reasoning_override(session_key, None)
-                if hasattr(self, "_pending_model_notes"):
-                    self._pending_model_notes.pop(session_key, None)
                 response = (response or "") + (
-                    "\n\n🔄 Session auto-reset — the conversation exceeded the "
+                    "\n\n⚠️ Context recovery blocked — the conversation exceeded the "
                     "maximum context size and could not be compressed further. "
-                    "Your next message will start a fresh session."
+                    "The session was not reset. Use /compress, switch to a larger "
+                    "context model, or use /new or /reset when you want a clean session."
                 )
 
             ts = datetime.now().isoformat()
@@ -9649,11 +9651,17 @@ class GatewayRunner:
             pass
 
         # Reset the session
+        retained_model_override = self._session_model_overrides.get(session_key)
+        if retained_model_override is not None:
+            retained_model_override = dict(retained_model_override)
         new_entry = self.session_store.reset_session(session_key)
 
-        # Clear any session-scoped model/reasoning overrides so the next agent
-        # picks up configured defaults instead of previous session switches.
-        self._session_model_overrides.pop(session_key, None)
+        # /new is a conversation boundary, not a model switch. Keep the current
+        # session model so the new agent starts with the model the user selected.
+        if retained_model_override is not None:
+            self._session_model_overrides[session_key] = retained_model_override
+        else:
+            self._session_model_overrides.pop(session_key, None)
         self._set_session_reasoning_override(session_key, None)
         if hasattr(self, "_pending_model_notes"):
             self._pending_model_notes.pop(session_key, None)
@@ -11073,12 +11081,11 @@ class GatewayRunner:
         session_entry.last_prompt_tokens = 0
         
         # Re-send by creating a fake text event with the old message
-        retry_event = MessageEvent(
+        retry_event = event.derive(
             text=last_user_msg,
             message_type=MessageType.TEXT,
             source=source,
             raw_message=event.raw_message,
-            channel_prompt=event.channel_prompt,
         )
         
         # Let the normal message handler process it
@@ -11151,8 +11158,15 @@ class GatewayRunner:
         if not args or lower == "status":
             return mgr.status_line()
 
-        if lower == "pause":
-            state = mgr.pause(reason="user-paused")
+        if lower in {"trace json", "trace --json"}:
+            return mgr.render_trace_json()
+
+        if lower == "trace":
+            return mgr.render_trace()
+
+        if lower == "pause" or lower.startswith("pause "):
+            reason = args[5:].strip() or "user-paused"
+            state = mgr.pause(reason=reason)
             if state is None:
                 return t("gateway.goal.no_goal_set")
             try:
@@ -11170,7 +11184,18 @@ class GatewayRunner:
                 return t("gateway.goal.no_resume")
             return t("gateway.goal.resumed", goal=state.goal)
 
-        if lower in {"clear", "stop", "done"}:
+        if lower == "done":
+            state = mgr.mark_done("marked done by user")
+            try:
+                adapter = self.adapters.get(event.source.platform) if event.source else None
+                _quick_key = self._session_key_for_source(event.source) if event.source else None
+                if adapter and _quick_key:
+                    self._clear_goal_pending_continuations(_quick_key, adapter)
+            except Exception as exc:
+                logger.debug("goal done: pending continuation cleanup failed: %s", exc)
+            return f"✓ Goal marked done: {state.goal}" if state is not None else t("gateway.no_active_goal")
+
+        if lower in {"clear", "stop"}:
             had = mgr.has_goal()
             mgr.clear()
             try:
@@ -11194,12 +11219,9 @@ class GatewayRunner:
         _quick_key = self._session_key_for_source(event.source) if event.source else None
         if adapter and _quick_key:
             try:
-                kickoff_event = MessageEvent(
+                kickoff_event = event.derive(
                     text=state.goal,
                     message_type=MessageType.TEXT,
-                    source=event.source,
-                    message_id=event.message_id,
-                    channel_prompt=event.channel_prompt,
                 )
                 self._enqueue_fifo(_quick_key, kickoff_event, adapter)
             except Exception as exc:
@@ -11353,7 +11375,40 @@ class GatewayRunner:
         if not mgr.is_active():
             return
 
-        decision = mgr.evaluate_after_turn(final_response or "", user_initiated=True)
+        messages = None
+        try:
+            loaded_messages = self.session_store.load_transcript(sid)
+            if isinstance(loaded_messages, list) and loaded_messages:
+                messages = loaded_messages
+        except Exception as exc:
+            logger.debug("goal continuation: transcript load failed for %s: %s", sid, exc)
+
+        await self._record_goal_external_evidence(
+            mgr,
+            session_id=sid,
+            source=source,
+            final_response=final_response,
+            messages=messages,
+        )
+
+        try:
+            decision = await asyncio.wait_for(
+                _run_goal_judge_off_loop(
+                    lambda: mgr.evaluate_after_turn(
+                        final_response or "",
+                        user_initiated=True,
+                        messages=messages,
+                    ),
+                ),
+                timeout=_GOAL_JUDGE_GATEWAY_TIMEOUT_SECS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "goal continuation: judge timed out after %.1fs for session %s",
+                _GOAL_JUDGE_GATEWAY_TIMEOUT_SECS,
+                sid,
+            )
+            return
         msg = decision.get("message") or ""
 
         # Defer the status line until after the adapter has delivered the
@@ -11379,7 +11434,7 @@ class GatewayRunner:
             _quick_key = self._session_key_for_source(source)
             if adapter and _quick_key:
                 cont_event = MessageEvent(
-                    text=prompt,
+                    text=f"[system] {prompt}",
                     message_type=MessageType.TEXT,
                     source=source,
                     message_id=None,
@@ -11388,6 +11443,130 @@ class GatewayRunner:
                 self._enqueue_fifo(_quick_key, cont_event, adapter)
         except Exception as exc:
             logger.debug("goal continuation: enqueue failed: %s", exc)
+
+    async def _record_goal_external_evidence(
+        self,
+        goal_manager: Any,
+        *,
+        session_id: str,
+        source: Any,
+        final_response: str,
+        messages: Any = None,
+    ) -> int:
+        """Collect gateway/plugin-produced goal evidence and write ledger entries.
+
+        Producers can report bounded evidence for the judge to consider, but
+        this path cannot complete checklist items or mark a goal done.
+        Invalid producer payloads are skipped so observability plugins cannot
+        break the normal goal loop.
+        """
+        try:
+            from hermes_cli.goals import (
+                EVIDENCE_SOURCE_HOOK,
+                EVIDENCE_SOURCE_PLUGIN,
+                EVIDENCE_TYPE_VERIFY,
+                EXTERNAL_EVIDENCE_SOURCES,
+            )
+        except Exception as exc:
+            logger.debug("goal evidence: goals module unavailable: %s", exc)
+            return 0
+
+        state = getattr(goal_manager, "state", None)
+        context = {
+            "session_id": session_id,
+            "goal": getattr(state, "goal", "") if state is not None else "",
+            "source": source,
+            "platform": getattr(source, "platform", None),
+            "chat_id": getattr(source, "chat_id", None),
+            "user_id": getattr(source, "user_id", None),
+            "final_response": final_response or "",
+            "messages": messages or [],
+        }
+
+        raw_results: list[tuple[str, Any]] = []
+        hooks = getattr(self, "hooks", None)
+        emit_collect = getattr(hooks, "emit_collect", None)
+        if callable(emit_collect):
+            try:
+                result = emit_collect("goal:evidence", context)
+                if asyncio.iscoroutine(result):
+                    result = await result
+                raw_results.append((EVIDENCE_SOURCE_HOOK, result))
+            except Exception as exc:
+                logger.debug("goal evidence: gateway hook collection failed: %s", exc)
+
+        try:
+            from hermes_cli.plugins import invoke_hook as _invoke_hook
+
+            raw_results.append((
+                EVIDENCE_SOURCE_PLUGIN,
+                _invoke_hook(
+                    "goal_external_evidence",
+                    session_id=session_id,
+                    goal=context["goal"],
+                    platform=context["platform"],
+                    chat_id=context["chat_id"],
+                    user_id=context["user_id"],
+                    final_response=final_response or "",
+                    messages=messages or [],
+                ),
+            ))
+        except Exception as exc:
+            logger.debug("goal evidence: plugin hook collection failed: %s", exc)
+
+        count = 0
+        for default_source, result in raw_results:
+            for payload in self._iter_goal_external_evidence_payloads(result):
+                summary = str(payload.get("summary") or "").strip()
+                if not summary:
+                    continue
+                payload_source = str(payload.get("source") or default_source).strip()
+                if payload_source not in EXTERNAL_EVIDENCE_SOURCES:
+                    logger.debug("goal evidence: rejected external source %r", payload_source)
+                    continue
+                try:
+                    recorded = goal_manager.record_external_evidence(
+                        source=payload_source,
+                        evidence_type=str(payload.get("evidence_type") or EVIDENCE_TYPE_VERIFY),
+                        summary=summary,
+                        item_ids=payload.get("item_ids") if isinstance(payload.get("item_ids"), list) else None,
+                        artifact_paths=payload.get("artifact_paths") if isinstance(payload.get("artifact_paths"), list) else None,
+                        command=payload.get("command") if isinstance(payload.get("command"), str) else None,
+                        result_summary=payload.get("result_summary") if isinstance(payload.get("result_summary"), str) else None,
+                        status=payload.get("status") if isinstance(payload.get("status"), str) else None,
+                    )
+                except Exception as exc:
+                    logger.debug("goal evidence: rejected producer payload: %s", exc)
+                    continue
+                if recorded is not None:
+                    count += 1
+        return count
+
+    @staticmethod
+    def _iter_goal_external_evidence_payloads(result: Any) -> list[dict]:
+        """Flatten hook return values into bounded evidence payload dicts."""
+        payloads: list[dict] = []
+
+        def visit(value: Any) -> None:
+            if len(payloads) >= 20:
+                return
+            if isinstance(value, dict):
+                if isinstance(value.get("evidence"), dict):
+                    visit(value["evidence"])
+                    return
+                if isinstance(value.get("evidence"), list):
+                    visit(value["evidence"])
+                    return
+                payloads.append(value)
+                return
+            if isinstance(value, (list, tuple)):
+                for item in value[:20]:
+                    visit(item)
+                    if len(payloads) >= 20:
+                        break
+
+        visit(result)
+        return payloads
 
     async def _handle_undo_command(self, event: MessageEvent) -> str:
         """Handle /undo command - remove the last user/assistant exchange."""
@@ -12047,6 +12226,13 @@ class GatewayRunner:
         prompt = event.get_command_args().strip()
         if not prompt:
             return t("gateway.background.usage")
+
+        # Inject reply context so the background agent sees what the user
+        # was replying to — same prefix the normal message path uses.
+        _reply_text = getattr(event, "reply_to_text", None)
+        if _reply_text and getattr(event, "reply_to_message_id", None):
+            _snippet = _reply_text[:500]
+            prompt = f'[Replying to: "{_snippet}"]\n\n{prompt}'
 
         source = event.source
         task_id = f"bg_{datetime.now().strftime('%H%M%S')}_{os.urandom(3).hex()}"
