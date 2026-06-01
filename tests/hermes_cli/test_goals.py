@@ -271,7 +271,7 @@ class TestGoalManager:
 
     def test_evaluate_after_turn_continue_under_budget(self, hermes_home):
         from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import GoalManager, GoalVerdict
 
         mgr = GoalManager(session_id="eval-sid-2", default_max_turns=5)
         mgr.set("a long goal")
@@ -279,7 +279,9 @@ class TestGoalManager:
         with patch.object(goals, "judge_goal", return_value=("continue", "more work", False)):
             decision = mgr.evaluate_after_turn("made some progress")
 
-        assert decision["verdict"] == "continue"
+        # First call triggers Phase-A decomposition. When decompose fails,
+        # a minimal fallback checklist is synthesized and verdict is DECOMPOSE.
+        assert decision["verdict"] == GoalVerdict.DECOMPOSE.value
         assert decision["should_continue"] is True
         assert decision["continuation_prompt"] is not None
         assert "a long goal" in decision["continuation_prompt"]
@@ -301,7 +303,7 @@ class TestGoalManager:
             assert mgr.state.status == "active"
 
             d2 = mgr.evaluate_after_turn("step 2")
-            # turns_used is now 2 which equals max_turns → paused
+            # Second call: Phase-B judge returns continue, but turns_used=2 >= max_turns=2 → paused
             assert d2["should_continue"] is False
             assert mgr.state.status == "paused"
             assert mgr.state.turns_used == 2
