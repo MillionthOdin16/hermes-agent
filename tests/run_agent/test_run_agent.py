@@ -3591,8 +3591,8 @@ class TestRunConversation:
     def test_minimax_delta_overflow_keeps_known_context_length(self, agent):
         """MiniMax reports overflow deltas like 'limit (2013)' without the real window.
 
-        Keep the known 204,800-token window and compress instead of probing down
-        to the generic 128K fallback tier.
+        Keep the known 204,800-token window and retry with a bounded one-shot
+        output cap instead of probing down or invoking compression.
         """
         self._setup_agent(agent)
         agent.provider = "minimax"
@@ -3626,7 +3626,7 @@ class TestRunConversation:
             )
             result = agent.run_conversation("hello", conversation_history=prefill)
 
-        mock_compress.assert_called_once()
+        mock_compress.assert_not_called()
         assert agent.context_compressor.context_length == 204_800
         assert agent.context_compressor._context_probed is False
         assert result["final_response"] == "Recovered after compression"
