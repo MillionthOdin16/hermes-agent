@@ -4693,6 +4693,122 @@ class TestSystemPromptStability:
         assert agent._cached_system_prompt == stored
         mock_db.get_session.assert_called_once_with(agent.session_id)
 
+    def test_legacy_stored_skills_prompt_rebuilt_for_current_inventory(self, agent):
+        """Legacy prompts with skill indexes have no freshness marker and must
+        be rebuilt so deleted or renamed skills do not linger in long sessions."""
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = (
+            "You are helpful.\n\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - hermes-skill-evolver: stale deleted skill\n"
+            "</available_skills>\n"
+        )
+        fresh = (
+            "You are helpful.\n\n"
+            "Skills snapshot fingerprint: sha256:bbbbbbbbbbbbbbbb\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - skill-autoresearch: current inheritor\n"
+            "</available_skills>\n"
+        )
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent._cached_system_prompt = None
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+
+        with (
+            patch.object(agent, "_build_system_prompt", return_value=fresh) as build_prompt,
+            patch("hermes_cli.plugins.invoke_hook"),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                system_message=None,
+                conversation_history=[{"role": "user", "content": "resume"}],
+            )
+
+        build_prompt.assert_called_once_with(None)
+        assert agent._cached_system_prompt == fresh
+        mock_db.update_system_prompt.assert_called_once_with(agent.session_id, fresh)
+
+    def test_stored_skills_prompt_rebuilt_when_fingerprint_changes(self, agent):
+        """Persisted prompts are reused only while the current skills inventory
+        has the same fingerprint."""
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = (
+            "You are helpful.\n\n"
+            "Skills snapshot fingerprint: sha256:aaaaaaaaaaaaaaaa\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - hermes-skill-evolver: stale deleted skill\n"
+            "</available_skills>\n"
+        )
+        current_skills = (
+            "Skills snapshot fingerprint: sha256:bbbbbbbbbbbbbbbb\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - skill-autoresearch: current inheritor\n"
+            "</available_skills>\n"
+        )
+        fresh = f"You are helpful.\n\n{current_skills}"
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent._cached_system_prompt = None
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+
+        with (
+            patch("run_agent.build_skills_system_prompt", return_value=current_skills),
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch.object(agent, "_build_system_prompt", return_value=fresh) as build_prompt,
+            patch("hermes_cli.plugins.invoke_hook"),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                system_message=None,
+                conversation_history=[{"role": "user", "content": "resume"}],
+            )
+
+        build_prompt.assert_called_once_with(None)
+        assert agent._cached_system_prompt == fresh
+        mock_db.update_system_prompt.assert_called_once_with(agent.session_id, fresh)
+
+    def test_stored_skills_prompt_reused_when_fingerprint_matches(self, agent):
+        """Matching skills fingerprints preserve the prefix-cache restore path."""
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = (
+            "You are helpful.\n\n"
+            "Skills snapshot fingerprint: sha256:aaaaaaaaaaaaaaaa\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - skill-autoresearch: current inheritor\n"
+            "</available_skills>\n"
+        )
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent._cached_system_prompt = None
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+
+        with (
+            patch("run_agent.build_skills_system_prompt", return_value=stored),
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch.object(agent, "_build_system_prompt") as build_prompt,
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                system_message=None,
+                conversation_history=[{"role": "user", "content": "resume"}],
+            )
+
+        build_prompt.assert_not_called()
+        assert agent._cached_system_prompt == stored
+        mock_db.update_system_prompt.assert_not_called()
+
     def test_fresh_build_when_no_history(self, agent):
         """On the first turn (no history), system prompt should be built fresh."""
         mock_db = MagicMock()
