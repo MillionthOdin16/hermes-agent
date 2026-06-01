@@ -444,6 +444,47 @@ def _parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
     return parse_frontmatter(content)
 
 
+def _build_frontmatter_index(
+    all_dirs: List[Path],
+) -> Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]]:
+    """Build a frontmatter name index across all skill directories.
+
+    Args:
+        all_dirs: List of skill directory paths to scan.
+
+    Returns:
+        Dict mapping frontmatter 'name' (or directory name if empty) to a list of
+        (skill_dir, skill_md_path, frontmatter) tuples. Used by skill_manager_tool
+        for collision detection that mirrors skill_view resolution.
+    """
+    from agent.skill_utils import iter_skill_index_files, parse_frontmatter
+
+    fm_index: Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]] = {}
+
+    for skills_dir in all_dirs:
+        if not skills_dir.exists():
+            continue
+        for skill_md in iter_skill_index_files(skills_dir, "SKILL.md"):
+            try:
+                content = skill_md.read_text(encoding="utf-8")
+                fm, _ = parse_frontmatter(content)
+            except Exception:
+                continue
+
+            # Use frontmatter name, fallback to directory name
+            skill_name = fm.get("name", "")
+            if not skill_name:
+                skill_name = skill_md.parent.name
+
+            if not skill_name:
+                continue
+
+            entry = (skills_dir, skill_md, fm)
+            fm_index.setdefault(skill_name, []).append(entry)
+
+    return fm_index
+
+
 def _get_category_from_path(skill_path: Path) -> Optional[str]:
     """
     Extract category from skill path based on directory structure.
