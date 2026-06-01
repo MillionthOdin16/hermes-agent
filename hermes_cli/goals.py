@@ -57,7 +57,7 @@ DEFAULT_JUDGE_TIMEOUT = 30.0
 # specifically constrained setups.
 DEFAULT_JUDGE_MAX_TOKENS = 4096
 # Cap how much of the last response + recent messages we send to the judge.
-_JUDGE_RESPONSE_SNIPPET_CHARS = 4000
+_JUDGE_RESPONSE_SNIPPET_CHARS = 8000
 # After this many consecutive judge *parse* failures (empty output / non-JSON),
 # the loop auto-pauses and points the user at the goal_judge config. API /
 # transport errors do NOT count toward this — those are transient. This guards
