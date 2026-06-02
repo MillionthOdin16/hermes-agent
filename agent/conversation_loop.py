@@ -1084,6 +1084,7 @@ def run_conversation(
         approx_request_tokens = estimate_request_tokens_rough(
             api_messages, tools=agent.tools or None
         )
+        _maybe_preclamp_anthropic_output_cap(agent, approx_request_tokens)
 
         _runtime_context_error = _ollama_context_limit_error(
             agent, approx_request_tokens
