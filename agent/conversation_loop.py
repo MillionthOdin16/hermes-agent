@@ -56,12 +56,37 @@ from agent.prompt_caching import apply_anthropic_cache_control
 from agent.retry_utils import jittered_backoff
 from agent.trajectory import has_incomplete_scratchpad
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
+from agent.prompt_builder import extract_skills_system_prompt_fingerprint
 from hermes_constants import PARTIAL_STREAM_STUB_ID
 from hermes_logging import set_session_context
 from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches, env_var_enabled
 
 logger = logging.getLogger(__name__)
+
+
+_GOAL_CONTINUATION_PREFIXES = (
+    "[Continuing toward your standing goal]\nGoal:",
+    "[system] [Continuing toward your standing goal]\nGoal:",
+)
+
+
+def _compact_goal_continuation_for_persistence(user_message: Any) -> Optional[str]:
+    """Return a compact transcript marker for synthetic goal continuations.
+
+    The full continuation prompt can include the entire goal, checklist, judge
+    feedback, and evidence instructions.  It must reach the model for the
+    current turn, but persisting it verbatim makes every future request replay
+    old scaffolding that no longer contains user intent.  Store a short marker
+    instead so long-running goals keep their working history without compounding
+    continuation boilerplate across turns.
+    """
+    if not isinstance(user_message, str):
+        return None
+    normalized = user_message.strip()
+    if not any(normalized.startswith(prefix) for prefix in _GOAL_CONTINUATION_PREFIXES):
+        return None
+    return "[system] [Continuing toward your standing goal]"
 
 
 def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str]:
@@ -115,6 +140,49 @@ def _ra():
     """
     import run_agent
     return run_agent
+
+
+def _current_skills_system_prompt_fingerprint(agent: Any) -> Optional[str]:
+    valid_tool_names = set(getattr(agent, "valid_tool_names", None) or set())
+    if not any(name in valid_tool_names for name in ("skills_list", "skill_view", "skill_manage")):
+        return None
+
+    try:
+        avail_toolsets = {
+            toolset
+            for toolset in (
+                _ra().get_toolset_for_tool(tool_name) for tool_name in valid_tool_names
+            )
+            if toolset
+        }
+        prompt = _ra().build_skills_system_prompt(
+            available_tools=valid_tool_names,
+            available_toolsets=avail_toolsets,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not rebuild skills prompt fingerprint for session %s: %s",
+            getattr(agent, "session_id", "unknown"),
+            exc,
+        )
+        return "__stale_unavailable__"
+
+    return extract_skills_system_prompt_fingerprint(prompt)
+
+
+def _stored_system_prompt_has_stale_skills(agent: Any, stored_prompt: str) -> bool:
+    if "<available_skills>" not in (stored_prompt or ""):
+        return False
+
+    stored_fingerprint = extract_skills_system_prompt_fingerprint(stored_prompt)
+    if not stored_fingerprint:
+        return True
+
+    current_fingerprint = _current_skills_system_prompt_fingerprint(agent)
+    if not current_fingerprint:
+        return True
+
+    return stored_fingerprint != current_fingerprint
 
 
 def _nous_entitlement_message(capability: str) -> str:
@@ -264,11 +332,17 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
                 agent.session_id, exc,
             )
 
-    if stored_prompt:
+    if stored_prompt and not _stored_system_prompt_has_stale_skills(agent, stored_prompt):
         # Continuing session — reuse the exact system prompt from the
         # previous turn so the Anthropic cache prefix matches.
         agent._cached_system_prompt = stored_prompt
         return
+    if stored_prompt:
+        logger.info(
+            "Stored system prompt for session %s has a stale skills snapshot; "
+            "rebuilding so the skills inventory is current.",
+            agent.session_id,
+        )
 
     if conversation_history and stored_state in ("null", "empty"):
         # Continuing session whose stored prompt is unusable.  The
@@ -427,7 +501,10 @@ def run_conversation(
     # Store stream callback for _interruptible_api_call to pick up
     agent._stream_callback = stream_callback
     agent._persist_user_message_idx = None
-    agent._persist_user_message_override = persist_user_message
+    persistence_user_message = persist_user_message
+    if persistence_user_message is None:
+        persistence_user_message = _compact_goal_continuation_for_persistence(user_message)
+    agent._persist_user_message_override = persistence_user_message
     # Generate unique task_id if not provided to isolate VMs between concurrent tasks
     effective_task_id = task_id or str(uuid.uuid4())
     # Expose the active task_id so tools running mid-turn (e.g. delegate_task
@@ -656,11 +733,12 @@ def run_conversation(
             # context windows (each pass summarises the middle N turns).
             for _pass in range(3):
                 _orig_len = len(messages)
+                _orig_messages = list(messages)
                 messages, active_system_prompt = agent._compress_context(
                     messages, system_message, approx_tokens=_preflight_tokens,
                     task_id=effective_task_id,
                 )
-                if len(messages) >= _orig_len:
+                if messages == _orig_messages:
                     break  # Cannot compress further
                 # Compression created a new session — clear the history
                 # reference so _flush_messages_to_session_db writes ALL
@@ -735,6 +813,7 @@ def run_conversation(
     truncated_tool_call_retries = 0
     truncated_response_parts: List[str] = []
     compression_attempts = 0
+    minimax_delta_output_cap_retried = False
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
 
     # Per-turn file-mutation verifier state.  Keyed by resolved path;
@@ -3032,14 +3111,60 @@ def run_conversation(
                         _provider_lower in {"minimax", "minimax-cn"}
                         or _base_lower.startswith((
                             "https://api.minimax.io/anthropic",
-                            "https://api.minimaxi.com/anthropic",
-                        ))
-                    )
                     minimax_delta_only_overflow = (
                         is_minimax_provider
-                        and new_ctx is None
+                        and parsed_limit is None
                         and "context window exceeds limit (" in error_msg
                     )
+                    if (
+                        minimax_delta_only_overflow
+                        and old_ctx
+                        and not minimax_delta_output_cap_retried
+                    ):
+                        # MiniMax reports only the overflow delta for both
+                        # prompt-too-large and input+max_tokens overflow. The
+                        # rough estimator can be high near the window, so first
+                        # retry with a conservative one-shot output cap before
+                        # invoking compression. If the prompt is genuinely too
+                        # long, the next error falls through to compression.
+                        cap_basis_tokens = approx_request_tokens or approx_tokens
+                        if cap_basis_tokens and cap_basis_tokens < old_ctx - 512:
+                            safe_out = max(1, old_ctx - cap_basis_tokens - 1024)
+                        else:
+                            safe_out = 512
+                        try:
+                            from agent.anthropic_adapter import _get_anthropic_max_output
+                            safe_out = min(safe_out, _get_anthropic_max_output(agent.model))
+                        except Exception:
+                            pass
+                        minimax_delta_output_cap_retried = True
+                        agent._ephemeral_max_output_tokens = safe_out
+                        agent._vprint(
+                            f"{agent.log_prefix}⚠️  MiniMax reported context overflow, "
+                            f"retrying once with "
+                            f"max_tokens={safe_out:,} (context_length unchanged at {old_ctx:,})",
+                            force=True,
+                        )
+                        compression_attempts += 1
+                        if compression_attempts > max_compression_attempts:
+                            agent._vprint(f"{agent.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
+                            agent._vprint(f"{agent.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
+                            logging.error(f"{agent.log_prefix}Context compression failed after {max_compression_attempts} attempts.")
+                            agent._persist_session(messages, conversation_history)
+                            return {
+                                "messages": messages,
+                                "completed": False,
+                                "api_calls": api_call_count,
+                                "error": f"Context length exceeded: max compression attempts ({max_compression_attempts}) reached.",
+                                "partial": True,
+                                "failed": True,
+                                "compression_exhausted": True,
+                            }
+                        restart_with_compressed_messages = True
+                        break
+                    if parsed_limit and parsed_limit < old_ctx:
+                        new_ctx = parsed_limit
+                        agent._vprint(f"{agent.log_prefix}Context limit detected from API: {new_ctx:,} tokens (was {old_ctx:,})", force=True)
 
                     if new_ctx is not None:
                         agent._buffer_vprint(f"Context limit detected from API: {new_ctx:,} tokens (was {old_ctx:,})")
@@ -4004,50 +4129,25 @@ def run_conversation(
                 # execute_code (programmatic tool calling).  These are
                 # cheap RPC-style calls that shouldn't eat the budget.
                 _tc_names = {tc.function.name for tc in assistant_message.tool_calls}
-                if _tc_names == {"execute_code"}:
-                    agent.iteration_budget.refund()
-                
-                # Use real token counts from the API response to decide
-                # compression.  prompt_tokens + completion_tokens is the
-                # actual context size the provider reported plus the
-                # assistant turn — a tight lower bound for the next prompt.
-                # Tool results appended above aren't counted yet, but the
-                # threshold (default 50%) leaves ample headroom; if tool
-                # results push past it, the next API call will report the
-                # real total and trigger compression then.
-                #
-                # If last_prompt_tokens is 0 (stale after API disconnect
-                # or provider returned no usage data), fall back to rough
-                # estimate to avoid missing compression.  Without this,
-                # a session can grow unbounded after disconnects because
-                # should_compress(0) never fires.  (#2153)
+                # Decide compression from the request Hermes would send next,
+                # after tool results have been appended. Provider prompt_tokens
+                # from the previous call exclude those tool results, so using
+                # them here can defer compaction by one expensive provider call
+                # after large searches, file reads, or terminal outputs.
                 _compressor = agent.context_compressor
-                if _compressor.last_prompt_tokens > 0:
-                    # Only use prompt_tokens — completion/reasoning
-                    # tokens don't consume context window space.
-                    # Thinking models (GLM-5.1, QwQ, DeepSeek R1)
-                    # inflate completion_tokens with reasoning,
-                    # causing premature compression.  (#12026)
+                _real_tokens = estimate_request_tokens_rough(
+                    messages,
+                    system_prompt=active_system_prompt or "",
+                    tools=agent.tools or None,
+                )
+                if _real_tokens <= 0 and _compressor.last_prompt_tokens > 0:
                     _real_tokens = _compressor.last_prompt_tokens
-                elif _compressor.last_prompt_tokens == -1:
-                    # Compression just ran and no API-reported prompt count
-                    # has arrived yet. Avoid treating a schema-heavy rough
-                    # post-compression estimate as real context pressure.
-                    _real_tokens = 0
-                else:
-                    # Include tool schemas — with 50+ tools enabled
-                    # these add 20-30K tokens the messages-only
-                    # estimate misses, which can skip compression
-                    # past the configured threshold (#14695).
-                    _real_tokens = estimate_request_tokens_rough(
-                        messages, tools=agent.tools or None
-                    )
 
                 if agent.compression_enabled and _compressor.should_compress(_real_tokens):
                     agent._safe_print("  ⟳ compacting context…")
                     messages, active_system_prompt = agent._compress_context(
                         messages, system_message,
-                        approx_tokens=agent.context_compressor.last_prompt_tokens,
+                        approx_tokens=_real_tokens,
                         task_id=effective_task_id,
                     )
                     # Compression created a new session — clear history so
