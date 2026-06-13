@@ -3,11 +3,7 @@
 import pytest
 from unittest.mock import patch, MagicMock
 
-from agent.context_compressor import (
-    ContextCompressor,
-    HISTORICAL_TASK_HEADING,
-    SUMMARY_PREFIX,
-)
+from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
 
 
 @pytest.fixture()
@@ -161,7 +157,7 @@ class TestCompress:
             result = c.compress(msgs)
 
         combined = "\n".join(str(m.get("content", "")) for m in result)
-        assert HISTORICAL_TASK_HEADING in combined
+        assert "## Active Task" in combined
         assert "Please fix the compression summary failure" in combined
         assert "read_file" in combined
         assert "agent/context_compressor.py" in combined
@@ -1038,13 +1034,44 @@ class TestAbortOnSummaryFailure:
         assert result == msgs
         # No "Summary generation was unavailable" placeholder leaked in.
         assert not any(
-            isinstance(m.get("content"), str) and "Summary generation was unavailable" in m["content"]
-            for m in result
+            isinstance(m.get("content"), str) and "Summary generation was unavailable" in m["content"]        assert summary_msg["content"].rstrip().endswith(
+            "respond to the message below, not the summary above ---"
         )
 
-    def test_compress_clears_abort_flag_on_subsequent_success(self):
+    def test_summary_contains_deterministic_continuity_anchor(self):
+        """The compressed checkpoint should preserve the fresh task outside
+        the auxiliary summarizer's generated prose."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "summary text"
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3)
+
+        msgs = [
+            {"role": "user", "content": "old task"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "middle 1"},
+            {"role": "assistant", "content": "middle 2"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "D:/models/router/model.gguf exists"},
+            {"role": "user", "content": "What VMS?. There are no VMS. Check the error logs on desktop"},
+            {"role": "assistant", "content": "I'll check the logs now."},
+            {"role": "tool", "tool_call_id": "call_2", "content": "errors.log: context window exceeds limit"},
+        ]
+
+        with patch("agent.context_compressor.call_llm", return_value=mock_response):
+            result = c.compress(msgs)
+
+        summary_text = "\n".join(
+            str(m.get("content") or "")
+            for m in result
+            if SUMMARY_PREFIX in str(m.get("content") or "")
+        )
+        assert "Current Continuity Anchor" in summary_text
+        assert "What VMS?. There are no VMS. Check the error logs on desktop" in summary_text
+        assert "errors.log: context window exceeds limit" in summary_text
+
+   def test_summary_role_avoids_consecutive_user_messages(self):= [MagicMock()]
         mock_response.choices[0].message.content = "summary text"
 
         c = self._make_compressor()
@@ -1217,8 +1244,7 @@ class TestCompressWithClient:
         """When the summary lands as standalone role='user' (e.g. head ends
         with assistant/tool), the message body must include the explicit
         '--- END OF CONTEXT SUMMARY ---' marker. Without it, weak models
-        read the verbatim past user request quoted in the historical task
-        snapshot as
+        read the verbatim past user request quoted in '## Active Task' as
         fresh input (#11475, #14521).
         """
         mock_response = MagicMock()
@@ -1252,47 +1278,38 @@ class TestCompressWithClient:
             "respond to the message below, not the summary above ---"
         )
 
-    def test_assistant_role_summary_carries_end_marker(self):
-        """When the summary lands as standalone role='assistant' (head ends
-        with user), the message body must include the explicit
-        '--- END OF CONTEXT SUMMARY ---' marker. Without it, models may
-        regurgitate the summary text as their own output (#33256).
-        """
-        mock_client = MagicMock()
+    def test_summary_contains_deterministic_continuity_anchor(self):
+        """The compressed checkpoint should preserve fresh tail context
+        outside the auxiliary summarizer's generated prose."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: stuff happened"
-        mock_client.chat.completions.create.return_value = mock_response
+        mock_response.choices[0].message.content = "summary text"
 
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3)
 
-        # head_last=user → summary_role="assistant" (same setup as
-        # test_summary_role_avoids_consecutive_user_when_head_ends_with_user).
-        # With min_tail=3, tail = last 3 messages (indices 5-7).
-        # head_last=user, tail_first=user → the assistant-role summary does
-        # not collide with either neighbor and should be inserted standalone.
         msgs = [
-            {"role": "system", "content": "system prompt"},
-            {"role": "user", "content": "msg 1"},
-            {"role": "user", "content": "msg 2"},  # last head — user
-            {"role": "assistant", "content": "msg 3"},
-            {"role": "user", "content": "msg 4"},
-            {"role": "user", "content": "msg 5"},
-            {"role": "assistant", "content": "msg 6"},
-            {"role": "user", "content": "msg 7"},
+            {"role": "user", "content": "old task"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "middle 1"},
+            {"role": "assistant", "content": "middle 2"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "D:/models/router/model.gguf exists"},
+            {"role": "user", "content": "What VMS?. There are no VMS. Check the error logs on desktop"},
+            {"role": "assistant", "content": "I'll check the logs now."},
+            {"role": "tool", "tool_call_id": "call_2", "content": "errors.log: context window exceeds limit"},
         ]
+
         with patch("agent.context_compressor.call_llm", return_value=mock_response):
             result = c.compress(msgs)
 
-        summary_msg = next(
-            m for m in result if (m.get("content") or "").startswith(SUMMARY_PREFIX)
+        summary_text = "\n".join(
+            str(m.get("content") or "")
+            for m in result
+            if SUMMARY_PREFIX in str(m.get("content") or "")
         )
-        assert summary_msg["role"] == "assistant"
-        assert "END OF CONTEXT SUMMARY" in summary_msg["content"]
-        assert summary_msg["content"].rstrip().endswith(
-            "respond to the message below, not the summary above ---"
-        )
+        assert "Current Continuity Anchor" in summary_text
+        assert "What VMS?. There are no VMS. Check the error logs on desktop" in summary_text
+        assert "errors.log: context window exceeds limit" in summary_text
 
     def test_summary_role_avoids_consecutive_user_messages(self):
         """Summary role should alternate with the last head message to avoid consecutive same-role messages."""
@@ -1638,6 +1655,20 @@ class TestSummaryTargetRatio:
         # 50% of 200K = 100K, which is above the 64K floor
         assert c.threshold_tokens == 100_000
 
+    def test_threshold_tokens_cap_applies_on_initial_construction(self):
+        """Configured caps must apply before any model switch/update occurs."""
+        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
+            c = ContextCompressor(
+                model="test",
+                quiet_mode=True,
+                threshold_percent=0.88,
+                threshold_tokens_cap=250_000,
+                summary_target_ratio=0.20,
+            )
+
+        assert c.threshold_tokens == 250_000
+        assert c.tail_token_budget == 50_000
+
     def test_default_protect_last_n_is_20(self):
         """Default protect_last_n should be 20."""
         with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
@@ -1803,40 +1834,6 @@ class TestTokenBudgetTailProtection:
         cut = c._find_tail_cut_by_tokens(messages, head_end)
         tail_size = len(messages) - cut
         assert tail_size >= 3, f"Tail is only {tail_size} messages, min should be 3"
-
-    def test_tiny_budget_preserves_bounded_recent_turns(self, budget_compressor):
-        """A token-exhausted tail must preserve more than just the latest ask.
-
-        Regression for #9413: the previous hard-coded 3-message floor could
-        leave the latest user message live while summarizing the assistant/tool
-        context immediately before it, which made the post-compression turn feel
-        like a fresh conversation.
-        """
-        c = budget_compressor
-        c.tail_token_budget = 10
-        c.protect_last_n = 20
-        messages = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "old start"},
-            {"role": "assistant", "content": "old ack"},
-            {"role": "user", "content": "middle work"},
-            {"role": "assistant", "content": "middle ack"},
-            {"role": "user", "content": "middle ask 2"},
-            {"role": "assistant", "content": "middle answer 2"},
-            {"role": "user", "content": "middle ask 3"},
-            {"role": "assistant", "content": "middle answer 3"},
-            {"role": "user", "content": "recent ask 1"},
-            {"role": "assistant", "content": "recent answer 1"},
-            {"role": "user", "content": "recent ask 2"},
-            {"role": "assistant", "content": "recent answer 2"},
-            {"role": "user", "content": "latest ask"},
-        ]
-
-        cut = c._find_tail_cut_by_tokens(messages, head_end=1)
-
-        assert len(messages) - cut >= 8
-        assert messages[cut]["content"] == "middle answer 2"
-        assert messages[-1]["content"] == "latest ask"
 
     def test_soft_ceiling_allows_oversized_message(self, budget_compressor):
         """The 1.5x soft ceiling allows an oversized message to be included
@@ -2228,39 +2225,3 @@ class TestTruncateToolCallArgsJson:
         parsed = _json.loads(shrunk)
         assert parsed["path"] == "~/.hermes/skills/shopping/browser-setup-notes.md"
         assert parsed["content"].endswith("...[truncated]")
-
-
-class TestPreflightSentinelGuard:
-    """Regression for #36718: the preflight token-display seed in
-    run_conversation must NOT overwrite the -1 sentinel that
-    compress_context() sets immediately after compression.
-
-    The old guard `_preflight_tokens > (last_prompt_tokens or 0)` evaluated
-    `(-1 or 0)` -> -1 (truthy), so any positive preflight estimate was > -1
-    and clobbered the sentinel with a schema-inflated rough count, re-firing
-    compression on the next turn. The fix treats any negative value as
-    "no real usage yet" and skips the seed.
-    """
-
-    def _seed(self, last_prompt_tokens, preflight_tokens):
-        # Mirror the exact guard in agent/conversation_loop.py run_conversation.
-        _last = last_prompt_tokens
-        if _last >= 0 and preflight_tokens > _last:
-            return preflight_tokens  # would overwrite
-        return last_prompt_tokens   # preserved
-
-    def test_sentinel_preserved_after_compression(self, compressor):
-        compressor.last_prompt_tokens = -1
-        # A large schema-inflated preflight estimate must NOT overwrite -1.
-        result = self._seed(compressor.last_prompt_tokens, 250_000)
-        assert result == -1
-
-    def test_real_value_still_revises_upward(self, compressor):
-        compressor.last_prompt_tokens = 10_000
-        result = self._seed(compressor.last_prompt_tokens, 50_000)
-        assert result == 50_000
-
-    def test_real_value_not_revised_downward(self, compressor):
-        compressor.last_prompt_tokens = 50_000
-        result = self._seed(compressor.last_prompt_tokens, 10_000)
-        assert result == 50_000

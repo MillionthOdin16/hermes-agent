@@ -2008,9 +2008,16 @@ class TelegramAdapter(BasePlatformAdapter):
                     error_callback=_polling_error_callback,
                 )
             
-            # Register bot commands so Telegram shows a hint menu when users type /
-            # List is derived from the central COMMAND_REGISTRY — adding a new
-            # gateway command there automatically adds it to the Telegram menu.
+            # Regis   async def edit_message(
+       self,
+       chat_id: str,
+       message_id: str,
+       content: str,
+       *,
+       finalize: bool = False,
+       metadata: Optional[Dict[str, Any]] = None,
+   ) -> SendResult:
+       """Edit a previously sent Telegram message.am menu.
             try:
                 from telegram import (
                     BotCommand,
@@ -2021,8 +2028,10 @@ class TelegramAdapter(BasePlatformAdapter):
                 from hermes_cli.commands import telegram_menu_commands
                 # Telegram allows up to 100 commands but has an undocumented
                 # payload size limit (~4KB total).  Limit to 30 core commands
-                # to stay well under the threshold while covering all categories.
-                menu_commands, hidden_count = telegram_menu_commands(max_commands=MAX_COMMANDS_PER_SCOPE)
+                # to stay well under the threshold while cove               return await self._edit_overflow_split(
+                   chat_id, message_id, content, finalize=finalize,
+                   metadata=metadata,
+               )DS_PER_SCOPE)
                 bot_commands = [BotCommand(name, desc) for name, desc in menu_commands]
                 # Register for all scopes independently — Telegram picks the
                 # narrowest matching scope per chat type (forum topics fall
@@ -2476,11 +2485,11 @@ class TelegramAdapter(BasePlatformAdapter):
         """
         if not self._bot:
             return SendResult(success=False, error="Not connected")
-
-        # Pre-flight: if content already exceeds the limit, split-and-deliver
-        # without round-tripping a doomed edit.
-        if utf16_len(content) > self.MAX_MESSAGE_LENGTH:
-            return await self._edit_overflow_split(
+       if utf16_len(content) > self.MAX_MESSAGE_LENGTH:
+           return await self._edit_overflow_split(
+               chat_id, message_id, content, finalize=finalize,
+               metadata=metadata,
+           )
                 chat_id, message_id, content, finalize=finalize, metadata=metadata,
             )
 
@@ -5747,6 +5756,11 @@ class TelegramAdapter(BasePlatformAdapter):
         they arrive within a few hundred milliseconds.  This method
         concatenates them and waits for a short quiet period before
         dispatching the combined message.
+
+        Command messages (starting with ``/``) are also routed through
+        here so that split ``/cmd <long args>`` messages are reassembled
+        before dispatch.  The flush logic detects the leading ``/`` and
+        promotes the batch to COMMAND type.
         """
         key = self._text_batch_key(event)
         existing = self._pending_text_batches.get(key)
@@ -5757,7 +5771,12 @@ class TelegramAdapter(BasePlatformAdapter):
         else:
             # Append text from the follow-up chunk
             if event.text:
-                existing.text = f"{existing.text}\n{event.text}" if existing.text else event.text
+                # When appending to a command batch, clean @botname from
+                # continuation chunks so the args don't carry a stale mention.
+                append_text = event.text
+                if existing.message_type == MessageType.COMMAND:
+                    append_text = self._clean_bot_trigger_text(append_text) or append_text
+                existing.text = f"{existing.text}\n{append_text}" if existing.text else append_text
             existing._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             # Merge any media that might be attached
             if event.media_urls:
@@ -5777,6 +5796,10 @@ class TelegramAdapter(BasePlatformAdapter):
 
         Uses a longer delay when the latest chunk is near Telegram's 4096-char
         split point, since a continuation chunk is almost certain.
+
+        If the reassembled text starts with ``/`` the batch is promoted to
+        COMMAND type so the gateway routes it through the command handler
+        rather than the LLM conversation path.
         """
         current_task = asyncio.current_task()
         try:
@@ -5807,9 +5830,12 @@ class TelegramAdapter(BasePlatformAdapter):
             event = self._pending_text_batches.pop(key, None)
             if not event:
                 return
+            # Promote to COMMAND if the reassembled text starts with /
+            if event.text and event.text.startswith("/"):
+                event.message_type = MessageType.COMMAND
             logger.info(
-                "[Telegram] Flushing text batch %s (%d chars)",
-                key, len(event.text or ""),
+                "[Telegram] Flushing text batch %s (%d chars, type=%s)",
+                key, len(event.text or ""), event.message_type.name,
             )
             await self.handle_message(event)
         finally:

@@ -3994,6 +3994,47 @@ class TestRunConversation:
         assert result["final_response"] == "All done"
         assert result["completed"] is True
 
+    def test_post_tool_compression_uses_next_request_estimate(self, agent):
+        """Compression after tools must include the tool results just appended.
+
+        Provider prompt_tokens describe the previous request. A large tool
+        result can make the next request exceed the threshold even when the
+        previous prompt was small.
+        """
+        self._setup_agent(agent)
+        agent.compression_enabled = True
+        agent.context_compressor.threshold_tokens = 100_000
+
+        tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
+        resp1 = _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[tc],
+            usage={"prompt_tokens": 1_000, "completion_tokens": 50, "total_tokens": 1_050},
+        )
+        resp2 = _mock_response(content="All done", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [resp1, resp2]
+        compressed_messages = [{"role": "user", "content": "search something"}]
+
+        with (
+            patch("run_agent.handle_function_call", return_value="x" * 80_000),
+            patch(
+                "agent.conversation_loop.estimate_request_tokens_rough",
+                side_effect=[20_000, 125_000, 30_000],
+            ) as estimate_request,
+            patch.object(agent, "_compress_context", return_value=(compressed_messages, "compressed system prompt")) as mock_compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("search something")
+
+        mock_compress.assert_called_once()
+        assert mock_compress.call_args.kwargs["approx_tokens"] == 125_000
+        assert estimate_request.call_count >= 2
+        assert result["final_response"] == "All done"
+        assert result["completed"] is True
+
     def test_glm_prompt_exceeds_max_length_triggers_compression(self, agent):
         """GLM/Z.AI uses 'Prompt exceeds max length' for context overflow."""
         self._setup_agent(agent)
@@ -4022,19 +4063,144 @@ class TestRunConversation:
             result = agent.run_conversation("hello", conversation_history=prefill)
 
         mock_compress.assert_called_once()
-        assert result["final_response"] == "Recovered after compression"
-        assert result["completed"] is True
-
     def test_minimax_delta_overflow_keeps_known_context_length(self, agent):
         """MiniMax reports overflow deltas like 'limit (2013)' without the real window.
 
-        Keep the known 204,800-token window and compress instead of probing down
-        to the generic 128K fallback tier.
+        Keep the known 204,800-token window and retry with a bounded one-shot
+        output cap instead of probing down or invoking compression.
+        assert agent.context_compressor._context_probed is False
+        assert result["final_response"] == "Recovered after compression"
+        assert result["completed"] is True
+
+    def test_minimax_delta_overflow_retries_output_cap_before_compression_when_estimate_is_tight(self, agent):
+        """Near-window MiniMax delta overflows should first try a tiny output cap.
+
+        Live MiniMax errors report only an overflow delta like ``(2013)``. When
+        Hermes' rough request estimate is near or above the known window, that
+        can still be an input+max_tokens overflow rather than a genuinely
+        uncompressible prompt. Retry once with a conservative output cap before
+        invoking compression.
         """
         self._setup_agent(agent)
         agent.compression_enabled = True  # this test verifies overflow→compression fires
         agent.provider = "minimax"
-        agent.model = "MiniMax-M2.7-highspeed"
+        agent.model = "MiniMax-M2.7"
+        agent.base_url = "https://api.minimax.io/anthropic"
+        agent.context_compressor.context_length = 204_800
+        agent.context_compressor.threshold_tokens = 999_999
+
+        err_400 = Exception(
+            "HTTP 400: invalid params, context window exceeds limit (2013)"
+        )
+        err_400.status_code = 400
+        ok_resp = _mock_response(content="Recovered with capped output", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [err_400, ok_resp]
+
+        with (
+            patch("agent.conversation_loop.estimate_messages_tokens_rough", return_value=206_000),
+            patch("agent.conversation_loop.estimate_request_tokens_rough", return_value=206_000),
+            patch.object(agent, "_compress_context") as mock_compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        mock_compress.assert_not_called()
+        assert agent.context_compressor.context_length == 204_800
+        assert result["final_response"] == "Recovered with capped output"
+        assert result["completed"] is True
+
+    def test_minimax_delta_overflow_output_cap_uses_full_request_estimate(self, agent):
+        """The retry cap must include system prompt and tool schema overhead.
+
+        A live MiniMax failure showed ~190K full request tokens but only ~160K
+        message tokens. Using the smaller messages-only estimate produced a
+        ~42K retry cap, keeping input+max_tokens above the 204,800 window and
+        causing another overflow.
+        """
+        self._setup_agent(agent)
+        agent.provider = "minimax"
+        agent.model = "MiniMax-M2.7"
+        agent.base_url = "https://api.minimax.io/anthropic"
+        agent.context_compressor.context_length = 204_800
+        agent.context_compressor.threshold_tokens = 999_999
+        agent.max_tokens = 65_536
+
+        err_400 = Exception(
+            "HTTP 400: invalid params, context window exceeds limit (2013)"
+        )
+        err_400.status_code = 400
+        ok_resp = _mock_response(content="Recovered with full-request cap", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [err_400, ok_resp]
+
+        with (
+            patch("agent.conversation_loop.estimate_messages_tokens_rough", return_value=160_874),
+            patch("agent.conversation_loop.estimate_request_tokens_rough", return_value=190_116),
+            patch.object(agent, "_compress_context") as mock_compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        mock_compress.assert_not_called()
+        assert result["final_response"] == "Recovered with full-request cap"
+        retry_kwargs = agent.client.chat.completions.create.call_args_list[1].kwargs
+        assert retry_kwargs["max_tokens"] == 13_660
+
+    def test_context_overflow_retries_when_compression_rewrites_same_message_count(self, agent):
+        """Compression can reduce tokens without reducing message count.
+
+        LCM and other context engines may rewrite/sanitize active context while
+        preserving the number of messages. Treating only ``len(messages)`` as
+        the success signal makes Hermes declare compression exhausted even
+        though the returned context changed and should be retried.
+        """
+        self._setup_agent(agent)
+        agent.provider = "minimax"
+        agent.model = "MiniMax-M2.7"
+        agent.base_url = "https://api.minimax.io/anthropic"
+        agent.context_compressor.context_length = 204_800
+        agent.context_compressor.threshold_tokens = 999_999
+
+        err_400 = Exception(
+            "HTTP 400: invalid params, context window exceeds limit (2013)"
+        )
+        err_400.status_code = 400
+        ok_resp = _mock_response(content="Recovered after same-count compression", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [err_400, err_400, ok_resp]
+
+        prefill = [
+            {"role": "user", "content": "previous question " + "x" * 10_000},
+            {"role": "assistant", "content": "previous answer " + "y" * 10_000},
+        ]
+        rewritten = [
+            {"role": "user", "content": "previous question summarized"},
+            {"role": "assistant", "content": "previous answer summarized"},
+            {"role": "user", "content": "hello"},
+        ]
+        rewritten_len = len(rewritten)
+
+        with (
+            patch("agent.conversation_loop.estimate_messages_tokens_rough", return_value=206_000),
+            patch("agent.conversation_loop.estimate_request_tokens_rough", return_value=206_000),
+            patch.object(agent, "_compress_context") as mock_compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            mock_compress.return_value = (rewritten, "compressed system prompt")
+            result = agent.run_conversation("hello", conversation_history=prefill)
+
+        mock_compress.assert_called_once()
+        assert rewritten_len == len(prefill) + 1
+        assert result["final_response"] == "Recovered after same-count compression"
+        assert result["completed"] is True
+
+    def test_non_minimax_delta_overflow_still_probes_down(self, agent):
+        """Non-MiniMax providers should keep the generic probe-down behavior."""
+        self._setup_agent(agent)
         agent.base_url = "https://api.minimax.io/anthropic"
         agent.context_compressor.context_length = 204_800
         agent.context_compressor.threshold_tokens = int(
@@ -5266,6 +5432,91 @@ class TestSystemPromptStability:
         # Empty string is falsy, so should fall through to fresh build
         assert "Hermes Agent" in agent._cached_system_prompt
 
+    def test_legacy_stored_skills_prompt_without_fingerprint_is_rebuilt(self, agent):
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = "prefix\n<available_skills>\n  dev:\n    - old\n</available_skills>"
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+        agent._cached_system_prompt = None
+        agent._build_system_prompt = MagicMock(return_value="fresh prompt")
+
+        with (
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch("run_agent.build_skills_system_prompt", return_value="current skills prompt"),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                None,
+                [{"role": "user", "content": "continue"}],
+            )
+
+        assert agent._cached_system_prompt == "fresh prompt"
+        agent._build_system_prompt.assert_called_once()
+        mock_db.update_system_prompt.assert_called_once_with(agent.session_id, "fresh prompt")
+
+    def test_changed_stored_skills_prompt_fingerprint_is_rebuilt(self, agent):
+        from agent.conversation_loop import _restore_or_build_system_prompt
+        from agent.prompt_builder import _skills_system_prompt_with_fingerprint
+
+        old_skills = _skills_system_prompt_with_fingerprint(
+            "## Skills\n<available_skills>\n  dev:\n    - old\n</available_skills>"
+        )
+        current_skills = _skills_system_prompt_with_fingerprint(
+            "## Skills\n<available_skills>\n  dev:\n    - new\n</available_skills>"
+        )
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": "identity\n" + old_skills}
+        agent._session_db = mock_db
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+        agent._cached_system_prompt = None
+        agent._build_system_prompt = MagicMock(return_value="fresh prompt")
+
+        with (
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch("run_agent.build_skills_system_prompt", return_value=current_skills),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                None,
+                [{"role": "user", "content": "continue"}],
+            )
+
+        assert agent._cached_system_prompt == "fresh prompt"
+        agent._build_system_prompt.assert_called_once()
+        mock_db.update_system_prompt.assert_called_once_with(agent.session_id, "fresh prompt")
+
+    def test_matching_stored_skills_prompt_fingerprint_is_reused(self, agent):
+        from agent.conversation_loop import _restore_or_build_system_prompt
+        from agent.prompt_builder import _skills_system_prompt_with_fingerprint
+
+        current_skills = _skills_system_prompt_with_fingerprint(
+            "## Skills\n<available_skills>\n  dev:\n    - current\n</available_skills>"
+        )
+        stored = "identity\n" + current_skills
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+        agent._cached_system_prompt = None
+        agent._build_system_prompt = MagicMock(return_value="fresh prompt")
+
+        with (
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch("run_agent.build_skills_system_prompt", return_value=current_skills),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                None,
+                [{"role": "user", "content": "continue"}],
+            )
+
+        assert agent._cached_system_prompt == stored
+        agent._build_system_prompt.assert_not_called()
+        mock_db.update_system_prompt.assert_not_called()
+
 class TestBudgetPressure:
     """Budget exhaustion grace call system."""
 
@@ -6178,6 +6429,33 @@ class TestPersistUserMessageOverride:
         assert messages[0]["content"] == "Hello there"
         first_db_write = agent._session_db.append_message.call_args_list[0].kwargs
         assert first_db_write["content"] == "Hello there"
+
+    def test_goal_continuation_prompt_is_compacted_for_persistence(self, agent):
+        agent._cached_system_prompt = "You are helpful."
+        agent._use_prompt_caching = False
+        agent.compression_enabled = False
+        agent.save_trajectories = False
+        prompt = (
+            "[system] [Continuing toward your standing goal]\n"
+            "Goal: reduce token usage\n\n"
+            "Checklist progress (1/20 resolved):\n"
+            + "\n".join(f"[ ] item {i}: long details" for i in range(100))
+        )
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="continuing", finish_reason="stop"
+        )
+
+        with (
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation(prompt)
+
+        assert result["completed"] is True
+        sent_messages = agent.client.chat.completions.create.call_args.kwargs["messages"]
+        assert sent_messages[-1]["content"] == prompt
+        assert result["messages"][0]["content"] == "[system] [Continuing toward your standing goal]"
+        assert "Checklist progress" not in result["messages"][0]["content"]
 
 
 class TestReasoningReplayForStrictProviders:

@@ -147,15 +147,9 @@ class GatewayStreamConsumer:
         self._edit_supported = True  # Disabled when progressive edits are no longer usable
         self._last_edit_time = 0.0
         self._last_sent_text = ""   # Track last-sent text to skip redundant edits
-        # True when the most recent _send_or_edit split-and-delivered across
-        # continuation messages (the adapter adopted a new message id).
-        self._last_edit_overflowed = False
         self._fallback_final_send = False
         self._fallback_prefix = ""
-        # True when fallback is sending only the missing tail after a partial
-        # Telegram overflow delivery.  In that case the already-visible prefix
-        # is intentional content, not a stale preview to delete.
-        self._fallback_preserve_partial_messages = False
+        self._last_fallback_send = 0.0  # Progressive fallback send throttle
         self._flood_strikes = 0         # Consecutive flood-control edit failures
         self._current_edit_interval = self.cfg.edit_interval  # Adaptive backoff
         self._final_response_sent = False
@@ -268,7 +262,7 @@ class GatewayStreamConsumer:
         self._last_sent_text = ""
         self._fallback_final_send = False
         self._fallback_prefix = ""
-        self._fallback_preserve_partial_messages = False
+        self._last_fallback_send = 0.0
         # #29346: a tool/segment boundary means what we delivered was an interim
         # preamble, not the final answer — clear the flags so a premature setter
         # can't fool the gateway. Safe: got_done returns before any reset, and
@@ -538,19 +532,7 @@ class GatewayStreamConsumer:
                         if split_at < _safe_limit // 2:
                             split_at = _safe_limit
                         chunk = self._accumulated[:split_at]
-                        # finalize=True so the adapter applies platform-specific
-                        # rich-text markup (e.g. Telegram MarkdownV2). This
-                        # sealed chunk will never be edited again — _message_id
-                        # is reset to None right below — so it must receive its
-                        # final formatting pass now, or early split messages
-                        # render raw markdown while only the last chunk renders.
-                        # is_turn_final=False: this is the first of several split
-                        # messages, NOT the turn-final answer, so the fresh-final
-                        # path (opt-in fresh_final_after_seconds) must not mark
-                        # the turn delivered on it (#29346 semantics).
-                        ok = await self._send_or_edit(
-                            chunk, finalize=True, is_turn_final=False,
-                        )
+                        ok = await self._send_or_edit(chunk)
                         if self._fallback_final_send or not ok:
                             # Edit failed (or backed off due to flood control)
                             # while attempting to split an oversized message.
@@ -589,20 +571,14 @@ class GatewayStreamConsumer:
                     if self._accumulated:
                         if self._fallback_final_send:
                             await self._send_fallback_final(self._accumulated)
-                        elif current_update_visible and (
-                            not self._adapter_requires_finalize
-                            or self._last_edit_overflowed
+                        elif (
+                            current_update_visible
+                            and not self._adapter_requires_finalize
                         ):
                             # Mid-stream edit above already delivered the
                             # final accumulated content.  Skip the redundant
-                            # final edit for adapters that don't need an
-                            # explicit finalize signal, and for any adapter
-                            # when that edit split-and-delivered across
-                            # continuations: the split edit carried
-                            # finalize=True itself, and re-finalizing with
-                            # the full text would overflow-split again into
-                            # the adopted continuation, duplicating chunks
-                            # on screen.
+                            # final edit — but only for adapters that don't
+                            # need an explicit finalize signal.
                             self._final_response_sent = True
                             self._final_content_delivered = True
                         elif self._message_id:
@@ -658,24 +634,52 @@ class GatewayStreamConsumer:
                         await self._flush_segment_tail_on_edit_failure()
                     self._reset_segment_state(preserve_no_edit=True)
 
+                # Progressive fallback: when edits are disabled by flood
+                # control, periodically send accumulated content as fresh
+                # messages so the user sees progress instead of silence.
+                _FALLBACK_SEND_INTERVAL = 5.0
+                if (
+                    self._fallback_final_send
+                    and not self._edit_supported
+                    and self._accumulated
+                ):
+                    _fb_elapsed = time.monotonic() - self._last_fallback_send
+                    if _fb_elapsed >= _FALLBACK_SEND_INTERVAL:
+                        _prefix = self._fallback_prefix or self._visible_prefix()
+                        _tail = self._accumulated
+                        if _prefix and _tail.startswith(_prefix):
+                            _tail = _tail[len(_prefix):].lstrip("\n")
+                        _tail = self._clean_for_display(_tail)
+                        if _tail.strip():
+                            try:
+                                _result = await self.adapter.send(
+                                    chat_id=self.chat_id,
+                                    content=_tail,
+                                    metadata=self.metadata,
+                                )
+                                if _result.success:
+                                    _new_prefix = self._clean_for_display(
+                                        self._accumulated
+                                    )
+                                    if self.cfg.cursor and _new_prefix.endswith(self.cfg.cursor):
+                                        _new_prefix = _new_prefix[:-len(self.cfg.cursor)]
+                                    self._fallback_prefix = _new_prefix
+                                    self._already_sent = True
+                                    self._notify_new_message()
+                            except Exception as _fb_err:
+                                logger.debug(
+                                    "Progressive fallback send error: %s", _fb_err,
+                                )
+                            self._last_fallback_send = time.monotonic()
+
                 await asyncio.sleep(0.05)  # Small yield to not busy-loop
 
         except asyncio.CancelledError:
-            # Best-effort final edit on cancellation.  finalize=True so
-            # REQUIRES_EDIT_FINALIZE platforms (Telegram) apply final
-            # formatting — a plain edit here would leave the entire reply
-            # rendered as a raw streaming preview while the success flags
-            # below suppress the gateway's formatted re-send.
-            # is_turn_final=False keeps _try_fresh_final from setting
-            # _final_response_sent itself; this handler owns the flags.
+            # Best-effort final edit on cancellation
             _best_effort_ok = False
             if self._accumulated and self._message_id:
                 try:
-                    _best_effort_ok = bool(
-                        await self._send_or_edit(
-                            self._accumulated, finalize=True, is_turn_final=False,
-                        )
-                    )
+                    _best_effort_ok = bool(await self._send_or_edit(self._accumulated))
                 except Exception:
                     pass
             # Only confirm final delivery if the best-effort send above
@@ -889,23 +893,17 @@ class GatewayStreamConsumer:
             # Each fallback chunk is a fresh platform message — notify
             # so any stale tool-progress bubble gets closed off.
             self._notify_new_message()
+            # Inter-chunk delay to avoid triggering send flood control
+            # when delivering multiple continuation chunks.
+            if len(chunks) > 1:
+                await asyncio.sleep(1.0)
 
         # Remove the frozen partial message so the user only sees the
-        # complete fallback response.  ONLY safe when the fallback re-sent
-        # the FULL final text (continuation == final_text).  When the
-        # prefix-based dedup above sent only the missing TAIL, the partial
-        # message IS the head of the answer — deleting it leaves the user
-        # with only the last part of the response (the "Gemini sent only
-        # the second half" symptom).  Best-effort — if the platform doesn't
+        # complete fallback response.  Best-effort — if the platform doesn't
         # implement ``delete_message``, the delete fails (flood control still
         # active, bot lacks permission, message too old to delete), the
         # partial remains but at least the full answer was delivered.
-        if (
-            stale_message_id
-            and stale_message_id != last_message_id
-            and not self._fallback_preserve_partial_messages
-            and continuation == final_text
-        ):
+        if stale_message_id and stale_message_id != last_message_id:
             delete_fn = getattr(self.adapter, "delete_message", None)
             if delete_fn is not None:
                 try:
@@ -922,7 +920,6 @@ class GatewayStreamConsumer:
         self._final_content_delivered = True
         self._last_sent_text = chunks[-1]
         self._fallback_prefix = ""
-        self._fallback_preserve_partial_messages = False
 
     def _is_flood_error(self, result) -> bool:
         """Check if a SendResult failure is due to flood control / rate limiting."""
@@ -1243,7 +1240,6 @@ class GatewayStreamConsumer:
                 return True
             # Failure already disabled drafts for this run; fall through to
             # the regular edit/send path below.
-        self._last_edit_overflowed = False
         try:
             if self._message_id is not None:
                 if self._edit_supported:
@@ -1300,7 +1296,6 @@ class GatewayStreamConsumer:
                             and result.message_id
                             and result.message_id != self._message_id
                         ):
-                            self._last_edit_overflowed = True
                             self._message_id = str(result.message_id)
                             self._message_created_ts = time.monotonic()
                             self._last_sent_text = ""
@@ -1311,35 +1306,6 @@ class GatewayStreamConsumer:
                         self._flood_strikes = 0
                         return True
                     else:
-                        raw_response = getattr(result, "raw_response", None)
-                        if isinstance(raw_response, dict) and raw_response.get("partial_overflow"):
-                            # Telegram edited/sent one or more overflow chunks,
-                            # but not the complete response.  Preserve the
-                            # visible prefix so the got_done fallback sends the
-                            # missing tail instead of marking a clipped topic
-                            # reply as final delivery.
-                            self._message_id = str(
-                                raw_response.get("last_message_id")
-                                or result.message_id
-                                or self._message_id
-                            )
-                            delivered_prefix = raw_response.get("delivered_prefix")
-                            if isinstance(delivered_prefix, str) and delivered_prefix:
-                                self._last_sent_text = delivered_prefix
-                                self._fallback_prefix = delivered_prefix
-                                self._fallback_preserve_partial_messages = text.startswith(
-                                    delivered_prefix
-                                )
-                            else:
-                                self._fallback_prefix = self._visible_prefix()
-                                self._fallback_preserve_partial_messages = False
-                            self._fallback_final_send = True
-                            self._edit_supported = False
-                            self._already_sent = True
-                            if getattr(result, "continuation_message_ids", ()):
-                                self._notify_new_message()
-                            return False
-
                         # Edit failed.  If this looks like flood control / rate
                         # limiting, use adaptive backoff: double the edit interval
                         # and retry on the next cycle.  Only permanently disable
@@ -1374,6 +1340,7 @@ class GatewayStreamConsumer:
                         self._fallback_final_send = True
                         self._edit_supported = False
                         self._already_sent = True
+                        self._last_fallback_send = time.monotonic()
                         # Best-effort: strip the cursor from the last visible
                         # message so the user doesn't see a stuck ▉.
                         await self._try_strip_cursor()
@@ -1405,6 +1372,7 @@ class GatewayStreamConsumer:
                     if not result.message_id:
                         self._fallback_prefix = self._visible_prefix()
                         self._fallback_final_send = True
+                        self._last_fallback_send = time.monotonic()
                         # Sentinel prevents re-entering the first-send path on
                         # every delta/tool boundary when platforms accept a
                         # message but do not return an editable message id.
