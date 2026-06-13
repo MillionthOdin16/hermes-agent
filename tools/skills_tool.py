@@ -489,6 +489,43 @@ def _parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
     return parse_frontmatter(content)
 
 
+def _build_frontmatter_index(
+    all_dirs: List[Path],
+) -> Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]]:
+    """Build a name → matches index across all skill directories.
+
+    Returns a mapping of frontmatter ``name`` (or directory name when frontmatter
+    is empty) to a list of ``(skills_dir, skill_md_path, frontmatter_dict)``
+    tuples. Multiple matches per name are preserved so collision detection
+    can flag duplicates — callers pick the first match when they just need
+    resolution (matches ``skill_view``'s authoritative-name strategy).
+
+    Used by ``tools.skill_manager_tool._find_skill`` so collision checks see
+    the same candidates that ``skill_view`` would resolve, even when a
+    skill's frontmatter name differs from its directory name.
+
+    Errors parsing individual skill files are swallowed: a single broken
+    ``SKILL.md`` must not prevent the index from being built for the rest.
+    """
+    from agent.skill_utils import iter_skill_index_files
+
+    index: Dict[str, List[Tuple[Path, Path, Dict[str, Any]]]] = {}
+    for skills_dir in all_dirs:
+        if not skills_dir.exists():
+            continue
+        for skill_md in iter_skill_index_files(skills_dir, "SKILL.md"):
+            try:
+                content = skill_md.read_text(encoding="utf-8")[:512]
+                fm, _ = _parse_frontmatter(content)
+            except Exception:
+                fm = {}
+            name = fm.get("name") or skill_md.parent.name
+            if not name:
+                continue
+            index.setdefault(name, []).append((skills_dir, skill_md, fm))
+    return index
+
+
 def _get_category_from_path(skill_path: Path) -> Optional[str]:
     """
     Extract category from skill path based on directory structure.
