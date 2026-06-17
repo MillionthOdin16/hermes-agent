@@ -3994,6 +3994,158 @@ class TestRunConversation:
         assert result["final_response"] == "All done"
         assert result["completed"] is True
 
+    def test_post_tool_compression_uses_next_request_estimate(self, agent):
+        """Compression after tools must include the tool results just appended.
+
+        Provider prompt_tokens describe the previous request. A large tool
+        result can make the next request exceed the threshold even when the
+        previous prompt was small.
+        """
+        self._setup_agent(agent)
+        agent.compression_enabled = True
+        agent.context_compressor.threshold_tokens = 100_000
+
+        tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
+        resp1 = _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[tc],
+            usage={"prompt_tokens": 1_000, "completion_tokens": 50, "total_tokens": 1_050},
+        )
+        resp2 = _mock_response(content="All done", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [resp1, resp2]
+        compressed_messages = [{"role": "user", "content": "search something"}]
+
+        with (
+            patch("run_agent.handle_function_call", return_value="x" * 80_000),
+            patch(
+                "agent.conversation_loop.estimate_request_tokens_rough",
+                side_effect=[20_000, 125_000, 30_000],
+            ) as estimate_request,
+            patch.object(agent, "_compress_context", return_value=(compressed_messages, "compressed system prompt")) as mock_compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("search something")
+
+        mock_compress.assert_called_once()
+        assert mock_compress.call_args.kwargs["approx_tokens"] == 125_000
+        assert estimate_request.call_count >= 2
+        assert result["final_response"] == "All done"
+        assert result["completed"] is True
+
+    def test_post_tool_dedupes_repeated_tool_outputs_before_next_request(self, agent):
+        """Repeated exact tool results should not be resent in full."""
+        self._setup_agent(agent)
+        agent.compression_enabled = True
+        agent.context_compressor.threshold_tokens = 999_999
+
+        duplicate = "same large output\n" + "x" * 5000
+        old_tool_call = {
+            "id": "old_call",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": "{}"},
+        }
+        history = [
+            {"role": "user", "content": "previous search"},
+            {"role": "assistant", "content": "", "tool_calls": [old_tool_call]},
+            {"role": "tool", "content": duplicate, "tool_call_id": "old_call", "tool_name": "web_search"},
+            {"role": "assistant", "content": "previous result"},
+        ]
+        tc = _mock_tool_call(name="web_search", arguments="{}", call_id="new_call")
+        resp1 = _mock_response(content="", finish_reason="tool_calls", tool_calls=[tc])
+        resp2 = _mock_response(content="All done", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [resp1, resp2]
+
+        with (
+            patch("run_agent.handle_function_call", return_value=duplicate),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("search again", conversation_history=history)
+
+        second_request = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
+        tool_messages = [m for m in second_request if m.get("role") == "tool"]
+        assert sum(1 for m in tool_messages if m.get("content") == duplicate) == 1
+        assert result["final_response"] == "All done"
+        assert result["completed"] is True
+
+    def test_post_tool_dedupes_repeated_tool_outputs_before_next_request(self, agent):
+        """Repeated exact tool results should not be resent in full."""
+        self._setup_agent(agent)
+        agent.compression_enabled = True
+        agent.context_compressor.threshold_tokens = 999_999
+
+        duplicate = "same large output\n" + "x" * 5000
+        old_tool_call = {
+            "id": "old_call",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": "{}"},
+        }
+        history = [
+            {"role": "user", "content": "previous search"},
+            {"role": "assistant", "content": "", "tool_calls": [old_tool_call]},
+            {"role": "tool", "content": duplicate, "tool_call_id": "old_call", "tool_name": "web_search"},
+            {"role": "assistant", "content": "previous result"},
+        ]
+        tc = _mock_tool_call(name="web_search", arguments="{}", call_id="new_call")
+        resp1 = _mock_response(content="", finish_reason="tool_calls", tool_calls=[tc])
+        resp2 = _mock_response(content="All done", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [resp1, resp2]
+
+        with (
+            patch("run_agent.handle_function_call", return_value=duplicate),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("search again", conversation_history=history)
+
+        second_request = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
+        tool_messages = [m for m in second_request if m.get("role") == "tool"]
+        assert sum(1 for m in tool_messages if m.get("content") == duplicate) == 1
+        assert result["final_response"] == "All done"
+        assert result["completed"] is True
+
+    def test_post_tool_dedupes_repeated_tool_outputs_before_next_request(self, agent):
+        """Repeated exact tool results should not be resent in full."""
+        self._setup_agent(agent)
+        agent.compression_enabled = True
+        agent.context_compressor.threshold_tokens = 999_999
+
+        duplicate = "same large output\n" + "x" * 5000
+        old_tool_call = {
+            "id": "old_call",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": "{}"},
+        }
+        history = [
+            {"role": "user", "content": "previous search"},
+            {"role": "assistant", "content": "", "tool_calls": [old_tool_call]},
+            {"role": "tool", "content": duplicate, "tool_call_id": "old_call", "tool_name": "web_search"},
+            {"role": "assistant", "content": "previous result"},
+        ]
+        tc = _mock_tool_call(name="web_search", arguments="{}", call_id="new_call")
+        resp1 = _mock_response(content="", finish_reason="tool_calls", tool_calls=[tc])
+        resp2 = _mock_response(content="All done", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [resp1, resp2]
+
+        with (
+            patch("run_agent.handle_function_call", return_value=duplicate),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("search again", conversation_history=history)
+
+        second_request = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
+        tool_messages = [m for m in second_request if m.get("role") == "tool"]
+        assert sum(1 for m in tool_messages if m.get("content") == duplicate) == 1
+        assert result["final_response"] == "All done"
+        assert result["completed"] is True
+
     def test_glm_prompt_exceeds_max_length_triggers_compression(self, agent):
         """GLM/Z.AI uses 'Prompt exceeds max length' for context overflow."""
         self._setup_agent(agent)
@@ -4028,8 +4180,8 @@ class TestRunConversation:
     def test_minimax_delta_overflow_keeps_known_context_length(self, agent):
         """MiniMax reports overflow deltas like 'limit (2013)' without the real window.
 
-        Keep the known 204,800-token window and compress instead of probing down
-        to the generic 128K fallback tier.
+        Keep the known 204,800-token window and retry with a bounded one-shot
+        output cap instead of probing down or invoking compression.
         """
         self._setup_agent(agent)
         agent.compression_enabled = True  # this test verifies overflow→compression fires
@@ -4064,7 +4216,7 @@ class TestRunConversation:
             )
             result = agent.run_conversation("hello", conversation_history=prefill)
 
-        mock_compress.assert_called_once()
+        mock_compress.assert_not_called()
         assert agent.context_compressor.context_length == 204_800
         assert agent.context_compressor._context_probed is False
         assert result["final_response"] == "Recovered after compression"
@@ -5254,6 +5406,122 @@ class TestSystemPromptStability:
         assert agent._cached_system_prompt == stored
         mock_db.get_session.assert_called_once_with(agent.session_id)
 
+    def test_legacy_stored_skills_prompt_rebuilt_for_current_inventory(self, agent):
+        """Legacy prompts with skill indexes have no freshness marker and must
+        be rebuilt so deleted or renamed skills do not linger in long sessions."""
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = (
+            "You are helpful.\n\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - hermes-skill-evolver: stale deleted skill\n"
+            "</available_skills>\n"
+        )
+        fresh = (
+            "You are helpful.\n\n"
+            "Skills snapshot fingerprint: sha256:bbbbbbbbbbbbbbbb\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - skill-autoresearch: current inheritor\n"
+            "</available_skills>\n"
+        )
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent._cached_system_prompt = None
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+
+        with (
+            patch.object(agent, "_build_system_prompt", return_value=fresh) as build_prompt,
+            patch("hermes_cli.plugins.invoke_hook"),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                system_message=None,
+                conversation_history=[{"role": "user", "content": "resume"}],
+            )
+
+        build_prompt.assert_called_once_with(None)
+        assert agent._cached_system_prompt == fresh
+        mock_db.update_system_prompt.assert_called_once_with(agent.session_id, fresh)
+
+    def test_stored_skills_prompt_rebuilt_when_fingerprint_changes(self, agent):
+        """Persisted prompts are reused only while the current skills inventory
+        has the same fingerprint."""
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = (
+            "You are helpful.\n\n"
+            "Skills snapshot fingerprint: sha256:aaaaaaaaaaaaaaaa\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - hermes-skill-evolver: stale deleted skill\n"
+            "</available_skills>\n"
+        )
+        current_skills = (
+            "Skills snapshot fingerprint: sha256:bbbbbbbbbbbbbbbb\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - skill-autoresearch: current inheritor\n"
+            "</available_skills>\n"
+        )
+        fresh = f"You are helpful.\n\n{current_skills}"
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent._cached_system_prompt = None
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+
+        with (
+            patch("run_agent.build_skills_system_prompt", return_value=current_skills),
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch.object(agent, "_build_system_prompt", return_value=fresh) as build_prompt,
+            patch("hermes_cli.plugins.invoke_hook"),
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                system_message=None,
+                conversation_history=[{"role": "user", "content": "resume"}],
+            )
+
+        build_prompt.assert_called_once_with(None)
+        assert agent._cached_system_prompt == fresh
+        mock_db.update_system_prompt.assert_called_once_with(agent.session_id, fresh)
+
+    def test_stored_skills_prompt_reused_when_fingerprint_matches(self, agent):
+        """Matching skills fingerprints preserve the prefix-cache restore path."""
+        from agent.conversation_loop import _restore_or_build_system_prompt
+
+        stored = (
+            "You are helpful.\n\n"
+            "Skills snapshot fingerprint: sha256:aaaaaaaaaaaaaaaa\n"
+            "<available_skills>\n"
+            "  general:\n"
+            "    - skill-autoresearch: current inheritor\n"
+            "</available_skills>\n"
+        )
+        mock_db = MagicMock()
+        mock_db.get_session.return_value = {"system_prompt": stored}
+        agent._session_db = mock_db
+        agent._cached_system_prompt = None
+        agent.valid_tool_names = {"skills_list", "skill_view", "skill_manage"}
+
+        with (
+            patch("run_agent.build_skills_system_prompt", return_value=stored),
+            patch("run_agent.get_toolset_for_tool", return_value="skills"),
+            patch.object(agent, "_build_system_prompt") as build_prompt,
+        ):
+            _restore_or_build_system_prompt(
+                agent,
+                system_message=None,
+                conversation_history=[{"role": "user", "content": "resume"}],
+            )
+
+        build_prompt.assert_not_called()
+        assert agent._cached_system_prompt == stored
+        mock_db.update_system_prompt.assert_not_called()
+
     def test_fresh_build_when_no_history(self, agent):
         """On the first turn (no history), system prompt should be built fresh."""
         mock_db = MagicMock()
@@ -6219,6 +6487,33 @@ class TestPersistUserMessageOverride:
         assert messages[0]["content"] == "Hello there"
         first_db_write = agent._session_db.append_message.call_args_list[0].kwargs
         assert first_db_write["content"] == "Hello there"
+
+    def test_goal_continuation_prompt_is_compacted_for_persistence(self, agent):
+        agent._cached_system_prompt = "You are helpful."
+        agent._use_prompt_caching = False
+        agent.compression_enabled = False
+        agent.save_trajectories = False
+        prompt = (
+            "[system] [Continuing toward your standing goal]\n"
+            "Goal: reduce token usage\n\n"
+            "Checklist progress (1/20 resolved):\n"
+            + "\n".join(f"[ ] item {i}: long details" for i in range(100))
+        )
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="continuing", finish_reason="stop"
+        )
+
+        with (
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation(prompt)
+
+        assert result["completed"] is True
+        sent_messages = agent.client.chat.completions.create.call_args.kwargs["messages"]
+        assert sent_messages[-1]["content"] == prompt
+        assert result["messages"][0]["content"] == "[system] [Continuing toward your standing goal]"
+        assert "Checklist progress" not in result["messages"][0]["content"]
 
 
 class TestReasoningReplayForStrictProviders:

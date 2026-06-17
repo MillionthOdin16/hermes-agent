@@ -1475,7 +1475,20 @@ class MessageEvent:
 
     # Timestamps
     timestamp: datetime = field(default_factory=datetime.now)
-    
+
+    def derive(self, **overrides) -> "MessageEvent":
+        """Create a new event copying all metadata from this one.
+
+        Only overrides the fields you pass. Carries forward everything else:
+        source, channel_prompt, auto_skill, reply_to_*, media_*,
+        raw_message, platform_update_id, timestamp, internal.
+
+        Use this instead of manual MessageEvent(...) construction when
+        forking an existing event with modified content.
+        """
+        import dataclasses
+        return dataclasses.replace(self, **overrides)
+
     def is_command(self) -> bool:
         """Check if this is a command message (e.g., /new, /reset)."""
         return self.text.startswith("/")

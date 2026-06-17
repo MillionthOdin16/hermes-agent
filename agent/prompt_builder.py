@@ -4,6 +4,7 @@ All functions are stateless. AIAgent._build_system_prompt() calls these to
 assemble pieces, then combines them with memory and ephemeral prompts.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -1013,6 +1014,7 @@ _SKILLS_PROMPT_CACHE_MAX = 8
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
 _SKILLS_SNAPSHOT_VERSION = 1
+_SKILLS_PROMPT_FINGERPRINT_RE = re.compile(r"Skills snapshot fingerprint: sha256:([0-9a-f]{16,64})")
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1028,6 +1030,26 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
             _skills_prompt_snapshot_path().unlink(missing_ok=True)
         except OSError as e:
             logger.debug("Could not remove skills prompt snapshot: %s", e)
+
+
+def extract_skills_system_prompt_fingerprint(prompt: str) -> str | None:
+    """Return the embedded skills inventory fingerprint from a system prompt."""
+    if not prompt:
+        return None
+    match = _SKILLS_PROMPT_FINGERPRINT_RE.search(prompt)
+    return match.group(1) if match else None
+
+
+def _skills_system_prompt_with_fingerprint(body: str) -> str:
+    """Embed a stable fingerprint so resumed sessions can detect stale skill inventories."""
+    if not body:
+        return body
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    marker = f"Skills snapshot fingerprint: sha256:{digest}\n"
+    anchor = "<available_skills>\n"
+    if anchor in body:
+        return body.replace(anchor, marker + anchor, 1)
+    return marker + body
 
 
 def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
@@ -1400,7 +1422,7 @@ def build_skills_system_prompt(
                 else:
                     index_lines.append(f"    - {name}")
 
-        result = (
+        body = (
             "## Skills (mandatory)\n"
             "Before replying, scan the skills below. If a skill matches or is even partially relevant "
             "to your task, you MUST load it with skill_view(name) and follow its instructions. "

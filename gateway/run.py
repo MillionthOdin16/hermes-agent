@@ -2006,7 +2006,7 @@ def _format_gateway_process_notification(evt: dict) -> "str | None":
         _out = evt.get("output", "")
         _sup = evt.get("suppressed", 0)
         text = (
-            f"[IMPORTANT: Background process {_sid} matched "
+            f"[system] [IMPORTANT: Background process {_sid} matched "
             f"watch pattern \"{_pat}\".\n"
             f"Command: {_cmd}\n"
             f"Matched output:\n{_out}"
@@ -3336,7 +3336,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         suppressing them.
         """
         text = getattr(event_or_text, "text", event_or_text) or ""
-        return str(text).startswith("[Continuing toward your standing goal]\nGoal:")
+        normalized = str(text)
+        if normalized.startswith("[system] "):
+            normalized = normalized[len("[system] "):]
+        return normalized.startswith("[Continuing toward your standing goal]\nGoal:")
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session.
@@ -7144,12 +7147,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     return "Usage: /queue <prompt>"
                 adapter = self.adapters.get(source.platform)
                 if adapter:
-                    queued_event = MessageEvent(
+                    queued_event = event.derive(
                         text=queued_text,
                         message_type=MessageType.TEXT,
-                        source=event.source,
-                        message_id=event.message_id,
-                        channel_prompt=event.channel_prompt,
                     )
                     self._enqueue_fifo(_quick_key, queued_event, adapter)
                 depth = self._queue_depth(_quick_key, adapter=self.adapters.get(source.platform))
@@ -7166,17 +7166,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 steer_text = event.get_command_args().strip()
                 if not steer_text:
                     return "Usage: /steer <prompt>"
+                # Prepend reply context so the agent sees what the user was
+                # replying to — covers the running-agent steer() path where
+                # text goes directly into the tool-result context.
+                _steer_reply = getattr(event, "reply_to_text", None)
+                if _steer_reply and getattr(event, "reply_to_message_id", None):
+                    _steer_snippet = _steer_reply[:500]
+                    steer_text = f'[Replying to: "{_steer_snippet}"]\n\n{steer_text}'
                 running_agent = self._running_agents.get(_quick_key)
                 if running_agent is _AGENT_PENDING_SENTINEL:
                     # Agent hasn't started yet — queue as turn-boundary fallback.
                     adapter = self.adapters.get(source.platform)
                     if adapter:
-                        queued_event = MessageEvent(
+                        queued_event = event.derive(
                             text=steer_text,
                             message_type=MessageType.TEXT,
-                            source=event.source,
-                            message_id=event.message_id,
-                            channel_prompt=event.channel_prompt,
                         )
                         adapter._pending_messages[_quick_key] = queued_event
                     return "Agent still starting — /steer queued for the next turn."
@@ -7193,12 +7197,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # Running agent is missing or lacks steer() — fall back to queue.
                 adapter = self.adapters.get(source.platform)
                 if adapter:
-                    queued_event = MessageEvent(
+                    queued_event = event.derive(
                         text=steer_text,
                         message_type=MessageType.TEXT,
-                        source=event.source,
-                        message_id=event.message_id,
-                        channel_prompt=event.channel_prompt,
                     )
                     adapter._pending_messages[_quick_key] = queued_event
                 return "No active agent — /steer queued for the next turn."
@@ -10058,7 +10059,40 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not mgr.is_active():
             return
 
-        decision = mgr.evaluate_after_turn(final_response or "", user_initiated=True)
+        messages = None
+        try:
+            loaded_messages = self.session_store.load_transcript(sid)
+            if isinstance(loaded_messages, list) and loaded_messages:
+                messages = loaded_messages
+        except Exception as exc:
+            logger.debug("goal continuation: transcript load failed for %s: %s", sid, exc)
+
+        await self._record_goal_external_evidence(
+            mgr,
+            session_id=sid,
+            source=source,
+            final_response=final_response,
+            messages=messages,
+        )
+
+        try:
+            decision = await asyncio.wait_for(
+                _run_goal_judge_off_loop(
+                    lambda: mgr.evaluate_after_turn(
+                        final_response or "",
+                        user_initiated=True,
+                        messages=messages,
+                    ),
+                ),
+                timeout=_GOAL_JUDGE_GATEWAY_TIMEOUT_SECS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "goal continuation: judge timed out after %.1fs for session %s",
+                _GOAL_JUDGE_GATEWAY_TIMEOUT_SECS,
+                sid,
+            )
+            return
         msg = decision.get("message") or ""
 
         # Defer the status line until after the adapter has delivered the
@@ -10069,6 +10103,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # without reversing the user-visible ordering.
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(source, msg)
+
+        # Notify plugins about goal evaluation outcome (observer-only).
+        try:
+            from hermes_cli.plugins import invoke_hook
+            invoke_hook(
+                "post_turn_goal_evaluation",
+                session_id=sid,
+                session_entry=session_entry,
+                source=source,
+                final_response=final_response or "",
+                messages=messages or [],
+                decision=decision,
+            )
+        except Exception as exc:
+            logger.debug("goal continuation: post_turn hook failed: %s", exc)
 
         if not decision.get("should_continue"):
             return
@@ -10084,7 +10133,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _quick_key = self._session_key_for_source(source)
             if adapter and _quick_key:
                 cont_event = MessageEvent(
-                    text=prompt,
+                    text=f"[system] {prompt}",
                     message_type=MessageType.TEXT,
                     source=source,
                     message_id=None,
@@ -15375,6 +15424,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             if not final_response:
                 error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
+                effective_session_id = getattr(agent_holder[0], 'session_id', session_id) if agent_holder[0] else session_id
                 return {
                     "final_response": error_msg,
                     "messages": result.get("messages", []),
