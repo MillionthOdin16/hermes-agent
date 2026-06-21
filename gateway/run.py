@@ -3256,7 +3256,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         resolved_session_key = session_key
         if not resolved_session_key and source is not None:
             try:
-                resolved_session_key = self._session_key_for_source(source)
+                _normalized = self._normalize_source_for_session_key(source)
+                resolved_session_key = self._session_key_for_source(_normalized)
             except Exception:
                 resolved_session_key = None
 
@@ -3272,10 +3273,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "max_tokens": override.get("max_tokens"),
             }
             if override_runtime.get("api_key"):
+                # Load the credential pool for the override's provider so that
+                # pool rotation can fire on 401/429 failures.  Without this,
+                # a /model switch that stores a single api_key in the override
+                # leaves the agent with credential_pool=None — the pool has
+                # multiple entries but the agent can't see them, so a single
+                # 401 on the override's key falls straight through to the
+                # provider-level fallback without trying the other keys.
+                override_provider = (override.get("provider") or "").strip().lower()
+                if override_provider:
+                    try:
+                        from agent.credential_pool import load_pool
+                        override_pool = load_pool(override_provider)
+                        if override_pool and override_pool.has_credentials():
+                            override_runtime["credential_pool"] = override_pool
+                    except Exception as _pool_exc:
+                        logger.debug(
+                            "Session model override: could not load credential pool for %s: %s",
+                            override_provider, _pool_exc,
+                        )
                 logger.debug(
-                    "Session model override (fast): session=%s config_model=%s -> override_model=%s provider=%s",
+                    "Session model override (fast): session=%s config_model=%s -> override_model=%s provider=%s pool=%s",
                     resolved_session_key or "", model, override_model,
                     override_runtime.get("provider"),
+                    bool(override_runtime.get("credential_pool")),
                 )
                 return override_model, override_runtime
             # Override exists but has no api_key — fall through to env-based
