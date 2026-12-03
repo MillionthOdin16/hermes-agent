@@ -293,6 +293,12 @@ CURATOR_REVIEW_PROMPT = (
     "(`skills.external_dirs`). The candidate list below is already filtered "
     "to local curator-managed skills only; external skills are externally "
     "owned and read-only to this background curator.\n"
+    "1b. The candidate list below is the ONLY population you may WRITE "
+    "to. A skill that is not in that list is user-owned or otherwise "
+    "off-limits: do not patch it, do not delete it, and do not go hunting "
+    "outside the list for targets. The list is already filtered to what "
+    "this pass may legally change, so a write to anything else is refused "
+    "by the guard — every attempt burns a tool call and changes nothing.\n"
     "2. DO NOT delete any skill. Archiving (moving the skill's directory "
     "into ~/.hermes/skills/.archive/) is the maximum destructive action. "
     "Archives are recoverable; deletion is not.\n"
@@ -307,6 +313,12 @@ CURATOR_REVIEW_PROMPT = (
     "run. You MAY still consolidate it into an umbrella — but only because "
     "the curator rewrites cron job skill references to follow consolidations; "
     "never simply prune it.\n"
+    "3d. If a skill you would like to consolidate is NOT in the list "
+    "because it is user-owned (no curator-management marker), do NOT "
+    "attempt to write to it and do NOT retry the refusal — leave it "
+    "alone and name it in your summary together with the exact remedy "
+    "`hermes curator adopt <name>`. Adoption is a user decision, so it "
+    "is never this pass's action.\n"
     "4. DO NOT use usage counters as a reason to skip consolidation. The "
     "counters are new and often mostly zero. Judge overlap on CONTENT, "
     "not on use_count. 'use=0' is not evidence a skill is valuable; it's "
@@ -407,6 +419,11 @@ CURATOR_REVIEW_PROMPT = (
     "the deterministic staleness pass's job, never this one's. "
     "`absorbed_into` drives cron-job skill-reference migration — "
     "guessing from your YAML summary after the fact is fragile.\n"
+    "   NOTE: `action=delete` IS the archive operation in this pass — it "
+    "moves the directory into ~/.hermes/skills/.archive/ and is "
+    "recoverable via `hermes curator restore <name>`. It is not a hard "
+    "delete, and it is the ONLY archiving mechanism available to you "
+    "(you have no terminal).\n"
     "  You have NO terminal access in this pass — every filesystem mutation "
     "goes through skill_manage above so it is ledgered and rollback-able "
     "(issue #96962). Reading files works through skill_view (including "
@@ -417,9 +434,12 @@ CURATOR_REVIEW_PROMPT = (
     "is NOT a reason to keep — it's a reason to move it under an "
     "umbrella as a subsection or support file.\n\n"
     "Expected output: real umbrella-ification. Process every obvious "
-    "cluster. If you end the pass with fewer than 10 archives, you "
-    "stopped too early — go back and look at the clusters you left "
-    "alone.\n\n"
+    "cluster in the writable set below. There is NO numeric quota: the "
+    "writable set is small by design, and archiving MORE than the content "
+    "justifies is as wrong as archiving too few. If you archive nothing "
+    "because nothing in the list genuinely belongs under an umbrella, that "
+    "is a correct pass — say so in the summary. What is NOT correct is "
+    "reaching outside the list to hit a number.\n\n"
     "When done, write a human summary AND a structured machine-readable "
     "block so downstream tooling can distinguish consolidation from "
     "pruning. Format EXACTLY:\n\n"
@@ -828,13 +848,80 @@ def _render_candidate_list() -> str:
     if not rows:
         return "No agent-created skills to review."
     cron_referenced = _cron_referenced_skills()
+    writable = _writable_candidate_names(rows)
     return "\n".join([f"Agent-created skills ({len(rows)}):\n"] + [
         f"- {r['name']}  provenance={r.get('provenance', 'agent')}  state={r['state']}  "
         f"pinned={'yes' if r.get('pinned') else 'no'}  cron={'yes' if r['name'] in cron_referenced else 'no'}  "
         f"activity={r.get('activity_count', 0)}  use={r.get('use_count', 0)}  view={r.get('view_count', 0)}  "
         f"patches={r.get('patch_count', 0)}  last_activity={r.get('last_activity_at') or 'never'}"
         for r in rows
+    ] + [
+        "",
+        f"WRITABLE in this pass ({len(writable)}) — the ONLY skills whose "
+        f"skill_manage writes will be accepted:\n"
+        + "\n".join(f"- {n}" for n in writable)
+        + "\nEvery other row above is read-only here (pinned, user-owned, "
+        "external, or bundled). Do not write to them.\n"
     ])
+
+
+def _writable_candidate_names(rows: List[Dict[str, Any]]) -> List[str]:
+    """Names in *rows* that the background-review write guard will ACCEPT.
+
+    THE SINGLE SOURCE OF TRUTH IS THE GUARD. This helper does not
+    re-declare the policy (pinned / bundled / hub / external /
+    curator-managed); it ASKS ``_background_review_write_guard`` for the
+    verdict. A list that disagrees with the guard is a list of guaranteed
+    refusals, and every refusal costs a tool call and a retry.
+
+    Measured 2026-12-03 (48 h archive-aware window): the previous list
+    rendered 32 rows of which **28 were pinned** — 87.5 % guaranteed
+    refusals — while the writable set was 4. The curator, told the list
+    was the population, went off-list and paid 58 ownership/pinned
+    refusals in one pass.
+    """
+    try:
+        from tools.skill_manager_guards import _background_review_write_guard
+    except Exception:
+        return [r["name"] for r in rows]
+    # The guard short-circuits to "allow" unless the CURRENT context is a
+    # background review. This list is rendered BEFORE the review fork is
+    # spawned, so the origin is NOT bound yet — bind it here so the guard
+    # returns the verdict the fork will actually get. Without this, every
+    # pinned/user-owned skill reads as writable.
+    token = None
+    try:
+        from tools.skill_provenance import (
+            BACKGROUND_REVIEW,
+            set_current_write_origin,
+        )
+        token = set_current_write_origin(BACKGROUND_REVIEW)
+    except Exception:
+        token = None
+    writable: List[str] = []
+    try:
+        for r in rows:
+            name = r["name"]
+            try:
+                skill_dir = skill_usage._find_skill_dir(name)
+            except Exception:
+                skill_dir = None
+            if skill_dir is None:
+                continue
+            try:
+                refusal = _background_review_write_guard(name, skill_dir, "delete")
+            except Exception:
+                refusal = None
+            if refusal is None:
+                writable.append(name)
+    finally:
+        if token is not None:
+            try:
+                from tools.skill_provenance import reset_current_write_origin
+                reset_current_write_origin(token)
+            except Exception:
+                pass
+    return writable
 
 
 def _llm_meta(summary: str, error: Optional[str] = None) -> Dict[str, Any]:
