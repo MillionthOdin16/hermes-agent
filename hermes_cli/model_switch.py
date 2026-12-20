@@ -873,7 +873,7 @@ def _resolve_alias_fallback(
     AmbiguousAliasError propagates: the alias exists on this provider, the user just has to
     choose — trying the next provider would silently switch them somewhere they didn't ask for."""
     results = (resolve_alias(raw_input, p, user_providers, custom_providers)
-               for p in authenticated_providers or ("openrouter", "nous"))
+               for p in authenticated_providers or ())
     return next((r for r in results if r is not None), None)
 
 
