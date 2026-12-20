@@ -519,7 +519,6 @@ class TestShouldCompress:
         assert compressor.should_compress(prompt_tokens=50000) is False
 
 
-
 class TestUpdateFromResponse:
     def test_updates_fields(self, compressor):
         compressor.awaiting_real_usage_after_compression = True
@@ -596,8 +595,6 @@ class TestCompress:
         return [{"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"} for i in range(n)]
 
 
-
-
     def test_fallback_summary_does_not_triplicate_latest_user_ask(self):
         """Regression for #49307: the deterministic fallback summary used to
         render the latest user ask verbatim under THREE headings (Task
@@ -658,11 +655,6 @@ class TestCompress:
         assert ContextCompressor._compute_threshold_tokens(372_000, 0.90) == 334_800
 
 
-
-
-
-
-
     def test_max_tokens_coercion_treats_non_int_as_no_reservation(self):
         """A non-int / non-positive max_tokens must coerce safely so the
         threshold arithmetic never raises. Guards the path where a mocked
@@ -685,7 +677,6 @@ class TestCompress:
         assert isinstance(c.max_tokens, int)
         assert isinstance(c.threshold_tokens, int)
         assert c.threshold_tokens > 0  # no crash, sane value
-
 
 
     def test_compress_strips_db_persisted_from_assembled_messages(self, compressor, fake_llm):
@@ -724,7 +715,6 @@ class TestCompress:
         c.compression_count = 1
         assert c._effective_protect_first_n() == 0
         assert c._protect_head_size(msgs) == 1  # system prompt only
-
 
 
 class TestTailBudgetCodexReplayFields:
@@ -845,7 +835,6 @@ class TestNonStringContent:
         assert c._summary_failure_cooldown_until > 0
 
 
-
     def test_string_message_coerced_to_summary_content(self):
         fake_response = SimpleNamespace(
             choices=[SimpleNamespace(message="plain summary text")]
@@ -868,8 +857,6 @@ class TestNonStringContent:
         assert summary.startswith(f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\n")
         assert "do something" in summary
         assert summary.endswith("plain summary text")
-
-
 
 
     def test_task_snapshot_skips_synthetic_user_scaffolding(self):
@@ -928,7 +915,6 @@ class TestNonStringContent:
         second = c._ground_historical_task_snapshot(first, turns)
         assert "- keep me" in second and "## Goal" in second
         assert second.count(HISTORICAL_TASK_HEADING) == 1
-
 
 
 class TestSummaryFailureCooldown:
@@ -994,8 +980,6 @@ class TestAuthFailureAborts:
             "active while multiplexing is on."
         )
         assert _is_summary_access_or_quota_error(err) is True
-
-
 
 
     def test_400_out_of_extra_usage_aborts_instead_of_dropping_context(self, fake_llm):
@@ -1090,7 +1074,6 @@ class TestAuthFailureAborts:
         fake_llm.push_aux(Error(403, "Your API key is invalid, blocked or out of funds."))
         c._generate_summary(self._msgs())
         assert c._last_summary_auth_failure is True
-
 
 
     def test_generate_summary_flags_network_failure(self, fake_llm):
@@ -1317,11 +1300,6 @@ class TestSummaryFallbackToMainModel:
         assert len(c._last_aux_model_failure_error) <= 220
 
 
-
-
-
-
-
 class TestStreamingClosedFailure:
     """httpcore / httpx premature stream-close errors are transient transport
     failures, not generic summary errors (#18458): they get the short
@@ -1539,10 +1517,6 @@ class TestSummaryFailureTrackingForGatewayWarning:
         assert "ghp_" not in fallback
 
 
-
-
-
-
 class TestAbortOnSummaryFailure:
     """Opt-in behavior (compression.abort_on_summary_failure=True):
     summary-generation failure ABORTS compression entirely — returns the
@@ -1586,7 +1560,6 @@ class TestAbortOnSummaryFailure:
         assert result == msgs
 
 
-
     def test_aux_fallback_clears_persisted_session_cooldown_before_retry(self, tmp_path):
         db = storage_handle(tmp_path)
         seed_session(db, "s1", "cli")
@@ -1621,7 +1594,6 @@ class TestAbortOnSummaryFailure:
         assert db.messages.read_compression_cooldown("s1", time.time()) is None
 
 
-
 class TestSummaryPrefixNormalization:
     def test_legacy_prefix_is_replaced(self):
         summary = ContextCompressor._with_summary_prefix("[CONTEXT SUMMARY]: did work")
@@ -1633,7 +1605,6 @@ class TestSummaryPrefixNormalization:
 
 
 class TestCompressWithClient:
-
 
 
     def test_sanitizer_matches_responses_call_id_when_id_differs(self, compressor):
@@ -1733,7 +1704,71 @@ class TestCompressWithClient:
         assert summary_msg["role"] == "assistant"
         assert summary_msg["content"].rstrip().endswith(_SUMMARY_END_MARKER.strip())
 
+    def test_summary_contains_deterministic_continuity_anchor(self):
+        """The compressed checkpoint should preserve fresh tail context
+        outside the auxiliary summarizer's generated prose."""
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "summary text"
 
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=3)
+
+        msgs = [
+            {"role": "user", "content": "old task"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "middle 1"},
+            {"role": "assistant", "content": "middle 2"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "D:/models/router/model.gguf exists"},
+            {"role": "user", "content": "What VMS?. There are no VMS. Check the error logs on desktop"},
+            {"role": "assistant", "content": "I'll check the logs now."},
+            {"role": "tool", "tool_call_id": "call_2", "content": "errors.log: context window exceeds limit"},
+        ]
+
+        with patch("agent.context_compressor.call_llm", return_value=mock_response):
+            result = c.compress(msgs)
+
+        summary_text = "\n".join(
+            str(m.get("content") or "")
+            for m in result
+            if SUMMARY_PREFIX in str(m.get("content") or "")
+        )
+        assert "Current Continuity Anchor" in summary_text
+        assert "What VMS?. There are no VMS. Check the error logs on desktop" in summary_text
+        assert "errors.log: context window exceeds limit" in summary_text
+
+    def test_summary_role_avoids_consecutive_user_messages(self):
+        """Summary role should alternate with the last head message to avoid consecutive same-role messages."""
+        mock_client = MagicMock()
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "[CONTEXT SUMMARY]: stuff happened"
+        mock_client.chat.completions.create.return_value = mock_response
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+
+        # Last head message (index 1) is "assistant" → summary should be "user".
+        # With min_tail=3, tail = last 3 messages (indices 5-7).
+        # head_last=assistant, tail_first=assistant → summary_role="user", no collision.
+        # Need 8 messages: min_for_compress = 2+3+1 = 6, must have > 6.
+        msgs = [
+            {"role": "user", "content": "msg 0"},
+            {"role": "assistant", "content": "msg 1"},
+            {"role": "user", "content": "msg 2"},
+            {"role": "assistant", "content": "msg 3"},
+            {"role": "user", "content": "msg 4"},
+            {"role": "assistant", "content": "msg 5"},
+            {"role": "user", "content": "msg 6"},
+            {"role": "assistant", "content": "msg 7"},
+        ]
+        with patch("agent.context_compressor.call_llm", return_value=mock_response):
+            result = c.compress(msgs)
+        summary_msg = [
+            m for m in result if (m.get("content") or "").startswith(SUMMARY_PREFIX)
+        ]
+        assert len(summary_msg) == 1
+        assert summary_msg[0]["role"] == "user"
 
 
     def test_double_collision_merges_summary_into_tail(self, fake_llm):
@@ -1871,18 +1906,34 @@ class TestCompressWithClient:
         assert ContextCompressor._strip_summary_prefix(standalone) == "STANDALONE_BODY"
 
 
-
-
-
 class TestSummaryTargetRatio:
     """Verify that summary_target_ratio properly scales budgets with context window."""
 
 
+    def test_threshold_tokens_cap_applies_on_initial_construction(self):
+        """Configured caps must apply before any model switch/update occurs."""
+        with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
+            c = ContextCompressor(
+                model="test",
+                quiet_mode=True,
+                threshold_percent=0.88,
+                threshold_tokens_cap=250_000,
+                summary_target_ratio=0.20,
+                tail_mode="legacy",  # use legacy formula so tail = threshold * ratio
+            )
+            # Round-8 refinement: force deferred context_length resolution
+            # before asserting threshold_tokens. The cap is applied lazily
+            # at first .context_length access (Round-7 deferred probe).
+            _ = c.context_length
 
+        assert c.threshold_tokens == 250_000
+        assert c.tail_token_budget == 50_000
 
-
-
-
+    def test_default_protect_last_n_is_20(self):
+        """Default protect_last_n should be 20."""
+        with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+        assert c.protect_last_n == 20
 
 
     def test_protect_first_n_0_preserves_only_system_prompt(self, fake_llm):
@@ -1975,7 +2026,6 @@ class TestTokenBudgetTailProtection:
         )
 
 
-
     def test_tiny_budget_preserves_bounded_recent_turns(self, budget_compressor):
         """A token-exhausted tail must preserve more than just the latest ask.
 
@@ -2027,6 +2077,22 @@ class TestTokenBudgetTailProtection:
         # Should have compressed (fewer messages than original)
         assert len(result) < len(messages)
 
+
+    def test_dedupe_duplicate_tool_results_keeps_newest_full_copy(self, budget_compressor):
+        """Exact repeated tool outputs should keep only the newest full payload."""
+        c = budget_compressor
+        duplicate = "same large output\n" + "x" * 5000
+        messages = [
+            {"role": "tool", "content": duplicate, "tool_call_id": "old"},
+            {"role": "assistant", "content": "middle"},
+            {"role": "tool", "content": duplicate, "tool_call_id": "new"},
+        ]
+
+        result, pruned = c.dedupe_duplicate_tool_results(messages)
+
+        assert pruned == 1
+        assert result[0]["content"].startswith("[Duplicate tool output")
+        assert result[2]["content"] == duplicate
 
     def test_prune_short_conv_protects_entire_tail(self, budget_compressor):
         """Regression guard for PR #17025.
@@ -2096,10 +2162,6 @@ class TestTokenBudgetTailProtection:
         )
 
 
-
-
-
-
 class TestUpdateModelBudgets:
     """Regression: update_model() must recalculate token budgets."""
 
@@ -2116,7 +2178,6 @@ class TestUpdateModelBudgets:
         assert comp.tail_token_budget != old_tail, "tail_token_budget should change"
         assert comp.tail_token_budget < old_tail, "smaller context → smaller budget"
         assert comp.max_summary_tokens != old_max_summary, "max_summary_tokens should change"
-
 
 
     def test_update_model_preserves_lean_mode(self):
@@ -2192,9 +2253,6 @@ class TestUpdateModelResetsCalibration:
         assert comp.should_defer_preflight_to_real_usage(comp.context_length + 5_000) is False
 
 
-
-
-
 class TestThresholdTokensCap:
     """Tests for the absolute token cap (compression.threshold_tokens).
 
@@ -2202,7 +2260,6 @@ class TestThresholdTokensCap:
     count. It must survive model switches (update_model re-applies it)
     and be clamped to the model's context length.
     """
-
 
 
     def test_no_cap_uses_ratio_only(self):
@@ -2234,10 +2291,6 @@ class TestThresholdTokensCap:
 
         assert comp.threshold_tokens_cap is None
         assert comp.threshold_tokens == ratio_only.threshold_tokens
-
-
-
-
 
 
     def test_invalid_cap_treated_as_none(self):
@@ -2286,7 +2339,6 @@ class TestThresholdTokensCap:
         assert comp.threshold_tokens == cap
         comp.update_model("model-b", context_length=2_000_000)
         assert comp.threshold_tokens == cap
-
 
 
 class TestHistoricalToolCallArgumentsStayCanonical:
@@ -2363,8 +2415,6 @@ class TestLazyContextResolution:
             mock_get.assert_called_once()
 
 
-
-
 class TestPreflightSentinelGuard:
     """Regression guards for the preflight token-display seed
     (ContextCompressor.maybe_seed_preflight_display_tokens, called from
@@ -2429,9 +2479,6 @@ class TestTurnPairPreservation:
     # ------------------------------------------------------------------
     # _find_turn_pair_end unit tests
     # ------------------------------------------------------------------
-
-
-
 
 
     # ------------------------------------------------------------------
@@ -3198,11 +3245,6 @@ class TestMinTailUserMessages:
         assert cut >= head_end + 1
 
 
-
-
-
-
-
     def test_blank_echo_does_not_count_toward_n(self):
         """A blank platform echo (empty user row) must not consume one of the
         N slots — otherwise the guarantee silently degrades to N-1 real turns
@@ -3244,7 +3286,6 @@ class TestMinTailUserMessages:
             if m["role"] == "user" and m["content"].strip()
         ]
         assert {"real oldest", "real middle", "real latest"} <= set(tail_users)
-
 
 
     def test_n_guarantee_wins_over_tail_token_budget_and_floor(self):
@@ -3346,7 +3387,6 @@ class TestTailTokenBudgetCeiling:
         assert messages[7:] == oversized_tail
 
 
-
 class TestContextLengthSetterCoherence:
     """The context_length setter must (a) not wipe runtime corrections on
     no-op re-assignment of the same window (codex app-server usage callback
@@ -3376,7 +3416,6 @@ class TestContextLengthSetterCoherence:
         # same window+percent: identical to a compressor born on that window.
         assert c.threshold_percent == fresh.threshold_percent
         assert c.threshold_tokens == fresh.threshold_tokens
-
 
 
 class TestPreLlmFeasibilityCheck:
