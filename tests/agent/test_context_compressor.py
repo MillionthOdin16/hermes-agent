@@ -2079,7 +2079,13 @@ class TestTokenBudgetTailProtection:
 
 
     def test_dedupe_duplicate_tool_results_keeps_newest_full_copy(self, budget_compressor):
-        """Exact repeated tool outputs should keep only the newest full payload."""
+        """Exact repeated tool outputs should keep only the newest full payload.
+
+        Upstream refactored the helper into the in-place ``_dedupe_tool_results``
+        (it mutates the list and returns the pruned count); this test used to call
+        the older ``dedupe_duplicate_tool_results(messages) -> (result, pruned)``
+        spelling, which no longer exists.
+        """
         c = budget_compressor
         duplicate = "same large output\n" + "x" * 5000
         messages = [
@@ -2088,7 +2094,8 @@ class TestTokenBudgetTailProtection:
             {"role": "tool", "content": duplicate, "tool_call_id": "new"},
         ]
 
-        result, pruned = c.dedupe_duplicate_tool_results(messages)
+        result = [m.copy() for m in messages]
+        pruned = c._dedupe_tool_results(result)
 
         assert pruned == 1
         assert result[0]["content"].startswith("[Duplicate tool output")
