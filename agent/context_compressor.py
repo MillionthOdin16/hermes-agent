@@ -3298,6 +3298,49 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             "summary_input_elided_record_count": coverage["elided_record_count"],
         })
 
+    def _build_continuity_anchor(self, messages: List[Dict[str, Any]]) -> str:
+        """Build a deterministic anchor from protected tail messages."""
+        if not messages:
+            return ""
+
+        user_items: list[str] = []
+        tool_items: list[str] = []
+        file_items: list[str] = []
+
+        def _compact(value: Any, limit: int = 420) -> str:
+            text = redact_sensitive_text(_content_text_for_contains(value))
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) > limit:
+                text = text[: limit - 15].rstrip() + " ...[truncated]"
+            return text
+
+        for msg in messages[-8:]:
+            role = msg.get("role")
+            text = _compact(msg.get("content"))
+            _collect_path_mentions(text, file_items)
+            if role == "user" and text:
+                _dedupe_append(user_items, text, limit=4)
+            elif role == "tool" and text:
+                tool_id = str(msg.get("tool_call_id") or "tool")
+                _dedupe_append(tool_items, f"{tool_id}: {text}", limit=4)
+
+        if not user_items and not tool_items and not file_items:
+            return ""
+
+        def _bullets(items: list[str]) -> str:
+            return "\n".join(f"- {item}" for item in items) if items else "- None."
+
+        return (
+            "## Current Continuity Anchor\n"
+            "Recent protected-tail context that must survive compaction:\n\n"
+            "### Recent User Requests\n"
+            f"{_bullets(user_items)}\n\n"
+            "### Recent Tool Evidence\n"
+            f"{_bullets(tool_items)}\n\n"
+            "### Referenced Files\n"
+            f"{_bullets(file_items[:8])}"
+        )
+
     def _fallback_to_main_for_compression(
         self, e: Exception, reason: str, failed_model: Optional[str] = None
     ) -> None:
@@ -4938,6 +4981,14 @@ Write only the summary body. Do not include any preamble or prefix."""
         compressed = self._assemble_head(messages, compress_start)
         tail_messages = self._assemble_tail(messages, compress_end, scan.tail_start, scan.summary_indices)
         summary, compressed, tail_messages = with_skill_safety_rule(summary, compressed, tail_messages)
+        # Fork: append a deterministic continuity anchor built from the protected
+        # tail, so the compacted summary still names the recent user requests,
+        # tool evidence and referenced files. Only for a real LLM summary —
+        # the deterministic fallback carries its own anchors.
+        summary_from_llm = bool(summary)
+        continuity_anchor = self._build_continuity_anchor(messages[compress_end:])
+        if summary_from_llm and continuity_anchor and "## Current Continuity Anchor" not in summary:
+            summary = summary.rstrip() + "\n\n" + continuity_anchor
         summary_role, merge_into_tail, force_user_leading, first_tail_visible_idx = (
             self._summary_placement(compressed, tail_messages, compress_start)
         )
