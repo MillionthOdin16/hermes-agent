@@ -6011,11 +6011,22 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return self._text_batch_delay_seconds
 
     async def _flush_text_batch(self, key: TextBatchKey) -> None:
-        """Own flush body (a cancel after the pop HOLDs the event: PTB acked it); a claiming image holds it (#33270)."""
+        """Own flush body (a cancel after the pop HOLDs the event: PTB acked it); a claiming image holds it (#33270).
+
+        A reassembled split command (``/command <args>`` continued across chunks) must re-enter the
+        gateway command path rather than the ordinary conversation path, so promote ``message_type``
+        before dispatch and surface the resolved type in the flush log line."""
+        def _log_text_flush(ev):
+            if ev.text and ev.text.startswith("/"):
+                ev.message_type = MessageType.COMMAND
+            logger.info(
+                "[Telegram] Flushing text batch %s (%d chars, type=%s)",
+                hash_for_log(key), len(ev.text or ""), ev.message_type.name,
+            )
         await self._flush_buffered(
             self._pending_text_batches, self._pending_text_batch_tasks, key,
             self._text_batch_delay_for(self._pending_text_batches.get(key)), "text",
-            lambda ev: logger.info("[Telegram] Flushing text batch %s (%d chars)", hash_for_log(key), len(ev.text or "")),
+            _log_text_flush,
             pause=lambda delay: wait_text_flush(self, key, delay))
 
     # -- Photo batching --
