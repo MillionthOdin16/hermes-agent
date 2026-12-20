@@ -680,3 +680,28 @@ def test_explicit_ttfb_max_seconds_still_caps(tmp_path, monkeypatch):
     wd = h._resolve_nonstream_watchdogs(agent, {"model": "gpt-5.5", "input": huge_input})
 
     assert wd.ttfb_timeout == 90.0, f"explicit cap ignored: {wd.ttfb_timeout}"
+
+
+def test_non_codex_api_mode_installs_no_request_token(tmp_path, monkeypatch):
+    """The token is codex_responses-only — other api_modes stay untouched."""
+    from agent import chat_completion_helpers as h
+
+    agent = _make_codex_agent(tmp_path, monkeypatch)
+    agent.api_mode = "chat_completions"
+
+    seen = {"token": "unset"}
+    dummy_client = SimpleNamespace()
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **k: dummy_client)
+
+    def fake_dispatch(_agent, _api_kwargs, *, make_client):
+        make_client("test")
+        seen["token"] = getattr(
+            _agent, "_active_codex_stream_request_token", "absent"
+        )
+        return SimpleNamespace(choices=[])
+
+    monkeypatch.setattr(h, "_dispatch_nonstreaming_api_request", fake_dispatch)
+
+    h.interruptible_api_call(agent, {"model": "gpt-5.5", "messages": []})
+
+    assert seen["token"] in (None, "absent")
