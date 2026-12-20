@@ -4985,7 +4985,16 @@ Write only the summary body. Do not include any preamble or prefix."""
         # tail, so the compacted summary still names the recent user requests,
         # tool evidence and referenced files. Only for a real LLM summary —
         # the deterministic fallback carries its own anchors.
-        summary_from_llm = bool(summary)
+        #
+        # ``bool(summary)`` does NOT mean "the LLM wrote this": the deterministic
+        # fallback also returns a non-empty summary, so a truthiness test appends
+        # the anchor to the fallback too. The anchor then inflates the summary
+        # past the original transcript, the compressor refuses the compaction
+        # ("would be larger than the original"), and no session rotation happens.
+        # ``_last_summary_fallback_used`` is reset per attempt in
+        # ``_begin_compress_attempt`` and set only by ``_fallback_summary_for_window``,
+        # so it is the exact discriminator.
+        summary_from_llm = bool(summary) and not getattr(self, "_last_summary_fallback_used", False)
         continuity_anchor = self._build_continuity_anchor(messages[compress_end:])
         if summary_from_llm and continuity_anchor and "## Current Continuity Anchor" not in summary:
             summary = summary.rstrip() + "\n\n" + continuity_anchor
