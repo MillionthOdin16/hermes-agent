@@ -801,6 +801,9 @@ class TestPreflightCompression:
     def test_preflight_retries_when_compression_rewrites_same_message_count(self, agent):
         """Preflight compression can make progress without reducing message count."""
         agent.compression_enabled = True
+        # The provider omits usage, so the rough estimate is the only signal and the
+        # preflight must not defer to a real-usage reading that will never arrive (#2153).
+        agent.context_compressor.note_usage_less_response()
         agent.context_compressor.context_length = 2000
         agent.context_compressor.threshold_tokens = 200
 
@@ -818,15 +821,29 @@ class TestPreflightCompression:
         ok_resp = _mock_response(content="After same-count preflight", finish_reason="stop")
         agent.client.chat.completions.create.side_effect = [ok_resp]
 
+        _rough_calls = {"n": 0}
+
+        def _rough_estimate(*_args, **_kwargs):
+            _rough_calls["n"] += 1
+            return 500 if _rough_calls["n"] == 1 else 100
+
         with (
             patch.object(agent, "_compress_context") as mock_compress,
             patch(
                 "agent.turn_context.estimate_request_tokens_rough",
-                side_effect=[500, 100, 100],
+                side_effect=_rough_estimate,
             ),
             patch(
-                "agent.conversation_loop.estimate_request_tokens_rough",
-                side_effect=[500, 100, 100],
+                "agent.model_metadata.estimate_request_tokens_rough",
+                side_effect=_rough_estimate,
+            ),
+            patch(
+                "agent.model_metadata.estimate_messages_tokens_rough",
+                side_effect=lambda *_a, **_kw: 100,
+            ),
+            patch(
+                "agent.model_metadata.estimate_tokens_rough",
+                side_effect=lambda *_a, **_kw: 0,
             ),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
